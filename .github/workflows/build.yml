@@ -1,0 +1,37 @@
+name: build-arm64
+
+on:
+  push:
+    branches: ['main']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain (the runner's clang-18 + lld-18) and ARM64 headers
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq libc6-dev-arm64-cross linux-libc-dev-arm64-cross
+          clang-18 --version | head -1
+
+      - name: Desktop build of the UI snapshot tool (compile check)
+        run: |
+          clang-18 -std=gnu17 -Wall -Wextra -Werror -Isrc tools/snap.c src/plex.c src/ui.c src/osd.c -o /tmp/snap
+
+      - name: Build xreal_plex (ARM64)
+        run: |
+          python3 build.py --clang clang-18 --nm llvm-nm-18
+          file dist/xreal_plex
+          readelf -d dist/xreal_plex | grep -E "NEEDED|RPATH|RUNPATH"
+          readelf -V dist/xreal_plex | grep -o "GLIBC_[0-9.]*" | sort -u
+          cp device/app.conf dist/app.conf
+          (cd dist && sha256sum xreal_plex app.conf > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xreal-plex-arm64
+          path: dist/

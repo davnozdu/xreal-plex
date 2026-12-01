@@ -1,0 +1,69 @@
+#ifndef XREAL_PLEX_H
+#define XREAL_PLEX_H
+
+/* Plex Media Server client: plain HTTP to the server (the glasses have no TLS),
+ * XML parsed by hand. Sign-in happens on the phone (XREAL Stream), which leaves
+ * the token and the server addresses in PLEX_CONF. */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef PLEX_CONF
+#define PLEX_CONF "/usrdata/opt/var/plex.conf"
+#endif
+#ifndef PLEX_CACHE
+#define PLEX_CACHE "/tmp/xreal-plex"
+#endif
+
+enum plex_kind { PK_DIR, PK_MOVIE, PK_SHOW, PK_SEASON, PK_EPISODE, PK_OTHER };
+
+struct plex_item {
+    int kind;
+    char title[112];       /* card title (show name for an episode) */
+    char sub[112];         /* second line: year, S1 E3, number of episodes... */
+    char key[96];          /* children path (folder, show, season) or /library/metadata/N */
+    char rating_key[16];
+    char thumb[96];        /* poster path on the server */
+    int64_t duration_ms, offset_ms;
+    int year, rating10, viewed, leaves, viewed_leaves;
+};
+
+struct plex_list {
+    struct plex_item *items;
+    int count, cap, total;   /* total: what the server has, may be more than count */
+    char path[160];
+};
+
+struct plex_details {
+    struct plex_item item;
+    char heading[160];     /* full title line */
+    char info[160];        /* year · duration · rating · genres */
+    char summary[2400];
+};
+
+struct plex_tab {
+    char title[48];
+    char path[96];
+};
+
+/* reads PLEX_CONF; 0 = token present */
+int plex_init(void);
+const char *plex_server(void);           /* the address in use, after plex_connect */
+int plex_connect(void);                   /* finds a reachable address, 0 = ok */
+int plex_tabs(struct plex_tab *tabs, int max);
+/* appends up to `size` items from path starting at l->count */
+int plex_list_more(struct plex_list *l, int size);
+void plex_list_reset(struct plex_list *l, const char *path);
+void plex_list_free(struct plex_list *l);
+int plex_details(const char *rating_key, struct plex_details *d);
+/* poster as JPEG in the cache, path written to out; 0 = ok */
+int plex_image(const char *thumb, int w, int h, char *out, size_t out_size);
+/* HLS address for the player: H.264 <= 1080p, AAC stereo, BITRATE from the conf */
+void plex_stream_url(char *out, size_t size, const char *rating_key, const char *session);
+void plex_timeline(const char *rating_key, const char *state, int64_t time_ms, int64_t duration_ms,
+                   const char *session);
+void plex_stop(const char *session);
+void plex_new_session(char out[33]);
+void plex_log(const char *fmt, ...);
+
+#endif

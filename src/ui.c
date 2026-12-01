@@ -1,0 +1,443 @@
+/* Drawing: a tab bar, a 6x2 poster grid and a details page, all in the OSD layer.
+ * Only the temple buttons drive it, so everything is a single linear cursor. */
+
+#include "ui.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wall"
+#pragma clang diagnostic ignored "-Wextra"
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wsign-compare"
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wcast-qual"
+#pragma clang diagnostic ignored "-Wshorten-64-to-32"
+#pragma clang diagnostic ignored "-Wunused-but-set-variable"
+#pragma clang diagnostic ignored "-Wcomma"
+#include "stb_image.h"
+#pragma clang diagnostic pop
+
+#define CACHE_SLOTS 28
+#define BIG_W 400
+#define BIG_H 600
+
+struct poster {
+    char thumb[96];
+    int w, h, failed;
+    unsigned stamp;
+    uint16_t *px;
+};
+
+static struct poster cache[CACHE_SLOTS];
+static unsigned clock_stamp;
+
+/* ------------------------------------------------------------------ pictures */
+
+static unsigned char *read_file(const char *path, int *len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    size_t cap = 128 * 1024, used = 0;
+    unsigned char *buf = malloc(cap);
+    while (buf) {
+        if (used == cap) {
+            unsigned char *next = cap < 8u * 1024 * 1024 ? realloc(buf, cap * 2) : NULL;
+            if (!next) { free(buf); buf = NULL; break; }
+            buf = next;
+            cap *= 2;
+        }
+        ssize_t n = read(fd, buf + used, cap - used);
+        if (n < 0) { free(buf); buf = NULL; break; }
+        if (n == 0) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    *len = (int)used;
+    return buf;
+}
+
+/* cover-scales the picture into dw x dh RGB565 */
+static uint16_t *decode(const char *path, int dw, int dh) {
+    int len = 0;
+    unsigned char *buf = read_file(path, &len);
+    if (!buf) return NULL;
+    int w = 0, h = 0, comp = 0;
+    unsigned char *rgb = stbi_load_from_memory(buf, len, &w, &h, &comp, 3);
+    free(buf);
+    if (!rgb || w <= 0 || h <= 0) {
+        if (rgb) stbi_image_free(rgb);
+        return NULL;
+    }
+    uint16_t *out = malloc((size_t)dw * (size_t)dh * 2);
+    if (out) {
+        int sw = w, sh = h;
+        if ((long)w * dh > (long)h * dw) sw = (int)((long)h * dw / dh);
+        else sh = (int)((long)w * dh / dw);
+        if (sw < 1) sw = 1;
+        if (sh < 1) sh = 1;
+        int ox = (w - sw) / 2, oy = (h - sh) / 2;
+        for (int y = 0; y < dh; y++) {
+            int sy = oy + (int)((long)y * sh / dh);
+            const unsigned char *row = rgb + (size_t)sy * (size_t)w * 3;
+            for (int x = 0; x < dw; x++) {
+                const unsigned char *p = row + (size_t)(ox + (int)((long)x * sw / dw)) * 3;
+                out[(size_t)y * dw + x] = (uint16_t)(((p[0] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[2] >> 3));
+            }
+        }
+    }
+    stbi_image_free(rgb);
+    return out;
+}
+
+static struct poster *find_poster(const char *thumb, int w, int h) {
+    if (!thumb[0]) return NULL;
+    for (int i = 0; i < CACHE_SLOTS; i++)
+        if (cache[i].thumb[0] && cache[i].w == w && cache[i].h == h && !strcmp(cache[i].thumb, thumb)) {
+            cache[i].stamp = ++clock_stamp;
+            return &cache[i];
+        }
+    return NULL;
+}
+
+/* 1 = a new picture arrived */
+static int load_poster(const char *thumb, int w, int h) {
+    if (!thumb[0] || find_poster(thumb, w, h)) return 0;
+    int slot = 0;
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        if (!cache[i].thumb[0]) { slot = i; break; }
+        if (cache[i].stamp < cache[slot].stamp) slot = i;
+    }
+    struct poster *p = &cache[slot];
+    free(p->px);
+    memset(p, 0, sizeof(*p));
+    snprintf(p->thumb, sizeof(p->thumb), "%s", thumb);
+    p->w = w;
+    p->h = h;
+    p->stamp = ++clock_stamp;
+    char file[200];
+    if (plex_image(thumb, w, h, file, sizeof(file)) == 0) p->px = decode(file, w, h);
+    p->failed = p->px == NULL;
+    return 1;
+}
+
+void ui_reset_cache(void) {
+    for (int i = 0; i < CACHE_SLOTS; i++) free(cache[i].px);
+    memset(cache, 0, sizeof(cache));
+}
+
+/* ---------------------------------------------------------------------- text */
+
+static int utf8_len(const char *s) {
+    int n = 0;
+    for (; *s; s++) if (((unsigned char)*s & 0xc0) != 0x80) n++;
+    return n;
+}
+
+/* byte offset of the n-th character */
+static int utf8_offset(const char *s, int chars) {
+    int i = 0;
+    while (s[i] && chars > 0) {
+        i++;
+        while (s[i] && ((unsigned char)s[i] & 0xc0) == 0x80) i++;
+        chars--;
+    }
+    return i;
+}
+
+static void text_fit(struct osd *d, int x, int y, const char *text, int scale, int max_chars) {
+    if (utf8_len(text) <= max_chars) {
+        osd_text(d, x, y, text, scale, max_chars);
+        return;
+    }
+    char tmp[256];
+    int cut = utf8_offset(text, max_chars - 2);
+    if (cut > (int)sizeof(tmp) - 4) cut = (int)sizeof(tmp) - 4;
+    memcpy(tmp, text, (size_t)cut);
+    memcpy(tmp + cut, "..", 3);
+    osd_text(d, x, y, tmp, scale, max_chars);
+}
+
+/* word wrap; returns the y after the last line */
+static int text_wrap(struct osd *d, int x, int y, const char *text, int scale, int cols, int max_lines) {
+    int line_h = 16 * scale + 6 * scale;
+    const char *p = text;
+    for (int line = 0; *p && line < max_lines; line++) {
+        while (*p == ' ') p++;
+        int len = utf8_len(p);
+        int take = len <= cols ? len : cols;
+        int bytes = utf8_offset(p, take);
+        if (take < len) {
+            int space = -1;
+            for (int i = bytes; i > 0; i--) if (p[i] == ' ') { space = i; break; }
+            if (space > bytes / 2) bytes = space;
+        }
+        char tmp[512];
+        if (bytes > (int)sizeof(tmp) - 4) bytes = (int)sizeof(tmp) - 4;
+        memcpy(tmp, p, (size_t)bytes);
+        tmp[bytes] = '\0';
+        if (line == max_lines - 1 && p[bytes]) {
+            int cut = utf8_offset(tmp, cols - 3);
+            memcpy(tmp + cut, "...", 4);
+        }
+        osd_text(d, x, y, tmp, scale, cols + 1);
+        y += line_h;
+        p += bytes;
+    }
+    return y;
+}
+
+/* -------------------------------------------------------------------- browser */
+
+struct ui_level *ui_top(struct ui_state *s) { return &s->levels[s->depth]; }
+
+static void placeholder(struct osd *d, int x, int y, int w, int h, const char *title, int seed) {
+    osd_box(d, x, y, w, h, 40 + (seed * 53) % 70, 40 + (seed * 97) % 70, 50 + (seed * 31) % 80);
+    char first[8] = "";
+    int n = utf8_offset(title, 1);
+    if (n > 0 && n < (int)sizeof(first)) { memcpy(first, title, (size_t)n); first[n] = '\0'; }
+    osd_text(d, x + w / 2 - 16, y + h / 2 - 32, first, 4, 2);
+}
+
+static void draw_card(struct osd *d, const struct plex_item *it, int x, int y, int selected, int seed) {
+    int w = UI_POSTER_W, h = UI_POSTER_H;
+    if (selected) osd_box(d, x - 6, y - 6, w + 12, h + 12 + 58, 235, 160, 0);
+    struct poster *p = find_poster(it->thumb, w, h);
+    if (p && p->px) osd_blit_565(d, x, y, w, h, p->px, w, h);
+    else placeholder(d, x, y, w, h, it->title, seed);
+
+    if (it->duration_ms > 0 && it->offset_ms > 0) {
+        int bar = (int)((int64_t)w * it->offset_ms / it->duration_ms);
+        osd_box(d, x, y + h - 8, w, 8, 30, 30, 30);
+        osd_box(d, x, y + h - 8, bar, 8, 235, 160, 0);
+    } else if (it->viewed || (it->leaves && it->viewed_leaves >= it->leaves)) {
+        osd_box(d, x + w - 34, y + 6, 28, 28, 235, 160, 0);
+        osd_text(d, x + w - 24, y + 12, "v", 1, 1);
+    } else if (it->leaves && it->viewed_leaves < it->leaves && it->kind != PK_EPISODE) {
+        char n[12];
+        snprintf(n, sizeof(n), "%d", it->leaves - it->viewed_leaves);
+        int bw = 8 * (int)strlen(n) + 16;
+        osd_box(d, x + w - bw - 6, y + 6, bw, 30, 235, 160, 0);
+        osd_text(d, x + w - bw + 2, y + 13, n, 1, 6);
+    }
+    osd_box(d, x, y + h, w, 58, selected ? 60 : 24, selected ? 60 : 26, selected ? 66 : 32);
+    text_fit(d, x + 8, y + h + 6, it->title, 1, (w - 16) / 8);
+    text_fit(d, x + 8, y + h + 30, it->sub, 1, (w - 16) / 8);
+}
+
+void ui_draw_browser(struct osd *d, struct ui_state *s) {
+    osd_box(d, 0, 0, d->width, d->height, 10, 10, 14);
+    /* tabs */
+    osd_box(d, 0, 0, d->width, 84, 22, 24, 30);
+    osd_text(d, 40, 18, "PLEX", 3, 4);
+    int x = 200;
+    for (int i = 0; i < s->tab_count; i++) {
+        int w = utf8_len(s->tabs[i].title) * 16 + 40;
+        int active = i == s->tab;
+        if (active) {
+            int hot = s->focus == FOCUS_TABS;
+            osd_box(d, x, 16, w, 52, hot ? 235 : 70, hot ? 160 : 72, hot ? 0 : 80);
+        }
+        osd_text(d, x + 20, 26, s->tabs[i].title, 2, 40);
+        x += w + 12;
+    }
+
+    struct ui_level *lv = ui_top(s);
+    int y0 = 110;
+    if (s->depth > 0) {
+        char crumb[256] = "";
+        for (int i = 1; i <= s->depth; i++) {
+            size_t n = strlen(crumb);
+            snprintf(crumb + n, sizeof(crumb) - n, "%s%s", i > 1 ? " > " : "", s->levels[i].title);
+        }
+        text_fit(d, 120, 96, crumb, 1, 200);
+        y0 = 132;
+    }
+
+    if (s->message) {
+        osd_text(d, 120, 400, s->message, 2, 100);
+    } else if (lv->list.count == 0) {
+        osd_text(d, 120, 400, "Nothing here", 2, 40);
+    } else {
+        int page = lv->cursor / UI_PER_PAGE;
+        int gap_x = (d->width - 240 - UI_COLS * UI_POSTER_W) / (UI_COLS - 1);
+        for (int i = 0; i < UI_PER_PAGE; i++) {
+            int idx = page * UI_PER_PAGE + i;
+            if (idx >= lv->list.count) break;
+            int cx = 120 + (i % UI_COLS) * (UI_POSTER_W + gap_x);
+            int cy = y0 + (i / UI_COLS) * (UI_POSTER_H + 58 + 28);
+            draw_card(d, &lv->list.items[idx], cx, cy, s->focus == FOCUS_GRID && idx == lv->cursor, idx);
+        }
+    }
+
+    /* footer: what is selected, position, keys */
+    osd_box(d, 0, d->height - 62, d->width, 62, 22, 24, 30);
+    char line[300];
+    if (s->focus == FOCUS_GRID && lv->list.count > 0) {
+        const struct plex_item *it = &lv->list.items[lv->cursor];
+        snprintf(line, sizeof(line), "%s  %s", it->title, it->sub);
+        text_fit(d, 40, d->height - 56, line, 1, 200);
+        int total = lv->list.total > 0 ? lv->list.total : lv->list.count;
+        snprintf(line, sizeof(line), "%d / %d", lv->cursor + 1, total);
+        osd_text(d, d->width - 40 - (int)strlen(line) * 8, d->height - 56, line, 1, 16);
+        osd_text(d, 40, d->height - 30, "+/- move   ALT open   2x ALT back", 1, 80);
+    } else {
+        osd_text(d, 40, d->height - 40, "+/- switch tab   ALT enter   2x ALT close", 1, 80);
+    }
+}
+
+int ui_load_posters(struct ui_state *s, int (*stop)(void)) {
+    struct ui_level *lv = ui_top(s);
+    if (s->message || lv->list.count == 0) return 0;
+    int page = lv->cursor / UI_PER_PAGE, got = 0;
+    /* the selected card first, then the rest of the page */
+    int order[UI_PER_PAGE + 1], n = 0;
+    order[n++] = lv->cursor;
+    for (int i = 0; i < UI_PER_PAGE; i++) {
+        int idx = page * UI_PER_PAGE + i;
+        if (idx < lv->list.count && idx != lv->cursor) order[n++] = idx;
+    }
+    for (int i = 0; i < n; i++) {
+        if (stop && stop()) break;
+        got |= load_poster(lv->list.items[order[i]].thumb, UI_POSTER_W, UI_POSTER_H);
+    }
+    return got;
+}
+
+#define PAGE_LOAD 60
+
+int ui_push(struct ui_state *s, const struct plex_item *it) {
+    if (s->depth + 1 >= UI_MAX_DEPTH || !it->key[0]) return -1;
+    struct ui_level *lv = &s->levels[s->depth + 1];
+    plex_list_reset(&lv->list, it->key);
+    lv->cursor = 0;
+    snprintf(lv->title, sizeof(lv->title), "%s", it->title);
+    if (plex_list_more(&lv->list, PAGE_LOAD) < 0) return -1;
+    if (lv->list.count == 1 && lv->list.items[0].kind == PK_SEASON) {
+        char key[96];
+        snprintf(key, sizeof(key), "%s", lv->list.items[0].key);
+        plex_list_reset(&lv->list, key);
+        if (plex_list_more(&lv->list, PAGE_LOAD) < 0) return -1;
+    }
+    s->depth++;
+    return 0;
+}
+
+void ui_pop(struct ui_state *s) {
+    if (s->depth > 0) s->depth--;
+}
+
+int ui_open_tab(struct ui_state *s, int tab) {
+    if (tab < 0 || tab >= s->tab_count) return -1;
+    s->tab = tab;
+    s->depth = 0;
+    struct ui_level *lv = &s->levels[0];
+    plex_list_reset(&lv->list, s->tabs[tab].path);
+    lv->cursor = 0;
+    snprintf(lv->title, sizeof(lv->title), "%s", s->tabs[tab].title);
+    return plex_list_more(&lv->list, PAGE_LOAD) < 0 ? -1 : 0;
+}
+
+void ui_ensure_loaded(struct ui_state *s) {
+    struct ui_level *lv = ui_top(s);
+    int page_end = (lv->cursor / UI_PER_PAGE + 2) * UI_PER_PAGE;
+    if (page_end > lv->list.count && (lv->list.total < 0 || lv->list.count < lv->list.total))
+        plex_list_more(&lv->list, PAGE_LOAD);
+}
+
+/* -------------------------------------------------------------------- details */
+
+static void clock_text(char *out, size_t size, int64_t ms) {
+    int s = (int)(ms / 1000);
+    if (s >= 3600) snprintf(out, size, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60);
+    else snprintf(out, size, "%d:%02d", s / 60, s % 60);
+}
+
+void ui_details_setup(struct ui_details *u) {
+    u->buttons = 0;
+    const struct plex_item *it = &u->info.item;
+    if (it->offset_ms > 0 && it->duration_ms > 0) {
+        char t[16];
+        clock_text(t, sizeof(t), it->offset_ms);
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "RESUME %s", t);
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "FROM START");
+    } else {
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "PLAY");
+    }
+    snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "BACK");
+    if (u->button >= u->buttons) u->button = 0;
+}
+
+int ui_load_details_poster(struct ui_details *u) {
+    return load_poster(u->info.item.thumb, BIG_W, BIG_H);
+}
+
+void ui_draw_details(struct osd *d, struct ui_details *u) {
+    osd_box(d, 0, 0, d->width, d->height, 10, 10, 14);
+    int px = 120, py = 120;
+    struct poster *p = find_poster(u->info.item.thumb, BIG_W, BIG_H);
+    if (p && p->px) osd_blit_565(d, px, py, BIG_W, BIG_H, p->px, BIG_W, BIG_H);
+    else placeholder(d, px, py, BIG_W, BIG_H, u->info.heading, 7);
+
+    int x = px + BIG_W + 70, cols = (d->width - x - 100) / 16;
+    int y = text_wrap(d, x, py, u->info.heading, 2, cols, 2);
+    y += 10;
+    y = text_wrap(d, x, y, u->info.info, 1, (d->width - x - 100) / 8, 2);
+    const struct plex_item *it = &u->info.item;
+    if (it->offset_ms > 0 && it->duration_ms > 0) {
+        int w = 600, bar = (int)((int64_t)w * it->offset_ms / it->duration_ms);
+        osd_box(d, x, y + 8, w, 10, 50, 50, 50);
+        osd_box(d, x, y + 8, bar, 10, 235, 160, 0);
+        y += 34;
+    }
+    y += 16;
+    text_wrap(d, x, y, u->info.summary, 1, 100, 14);
+
+    int bx = x, by = py + BIG_H - 64;
+    for (int i = 0; i < u->buttons; i++) {
+        int w = (int)strlen(u->labels[i]) * 16 + 48;
+        int sel = i == u->button;
+        osd_box(d, bx, by, w, 64, sel ? 235 : 44, sel ? 160 : 46, sel ? 0 : 56);
+        osd_text(d, bx + 24, by + 16, u->labels[i], 2, 30);
+        bx += w + 24;
+    }
+    osd_box(d, 0, d->height - 62, d->width, 62, 22, 24, 30);
+    osd_text(d, 40, d->height - 40, "+/- choose   ALT select   2x ALT back", 1, 80);
+}
+
+void ui_draw_message(struct osd *d, const char *title, const char *lines) {
+    osd_box(d, 0, 0, d->width, d->height, 10, 10, 14);
+    osd_box(d, 0, 0, d->width, 84, 22, 24, 30);
+    osd_text(d, 40, 18, "PLEX", 3, 4);
+    osd_text(d, 160, 300, title, 3, 40);
+    int y = 380;
+    const char *p = lines;
+    while (p && *p) {
+        const char *nl = strchr(p, '\n');
+        int n = nl ? (int)(nl - p) : (int)strlen(p);
+        char tmp[200];
+        if (n >= (int)sizeof(tmp)) n = (int)sizeof(tmp) - 1;
+        memcpy(tmp, p, (size_t)n);
+        tmp[n] = '\0';
+        osd_text(d, 160, y, tmp, 2, 100);
+        y += 44;
+        p = nl ? nl + 1 : NULL;
+    }
+    osd_box(d, 0, d->height - 62, d->width, 62, 22, 24, 30);
+    osd_text(d, 40, d->height - 40, "ALT retry   2x ALT close", 1, 60);
+}
+
+void ui_draw_playing(struct osd *d, const char *title) {
+    osd_box(d, 0, 0, d->width, d->height, 0, 0, 0);
+    osd_text(d, 160, 460, "Starting...", 2, 20);
+    text_fit(d, 160, 520, title, 2, 100);
+}

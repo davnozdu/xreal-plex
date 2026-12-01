@@ -1,0 +1,60 @@
+#ifndef XREAL_PLEX_UI_H
+#define XREAL_PLEX_UI_H
+
+#include "osd.h"
+#include "plex.h"
+
+#define UI_MAX_TABS 12
+#define UI_MAX_DEPTH 8
+#define UI_COLS 6
+#define UI_ROWS 2
+#define UI_PER_PAGE (UI_COLS * UI_ROWS)
+#define UI_POSTER_W 240
+#define UI_POSTER_H 360
+
+enum { FOCUS_TABS, FOCUS_GRID };
+
+struct ui_level {
+    struct plex_list list;
+    int cursor;
+    char title[64];
+};
+
+struct ui_state {
+    struct plex_tab tabs[UI_MAX_TABS];
+    int tab_count, tab;
+    struct ui_level levels[UI_MAX_DEPTH];
+    int depth;                 /* levels[depth] is on screen */
+    int focus;
+    const char *message;       /* shown instead of the grid (loading, errors) */
+};
+
+struct ui_level *ui_top(struct ui_state *s);
+void ui_draw_browser(struct osd *d, struct ui_state *s);
+/* fetches and decodes posters of the visible page that are not cached yet; stops
+ * early when stop() says a key is waiting. Returns 1 when something new arrived. */
+int ui_load_posters(struct ui_state *s, int (*stop)(void));
+
+/* details: button 0..count-1 */
+struct ui_details {
+    struct plex_details info;
+    int button, buttons;
+    char labels[3][32];
+};
+void ui_details_setup(struct ui_details *u);
+void ui_draw_details(struct osd *d, struct ui_details *u);
+int ui_load_details_poster(struct ui_details *u);
+
+/* opens a folder/show/season as a new level (a show with one season opens the season) */
+int ui_push(struct ui_state *s, const struct plex_item *it);
+void ui_pop(struct ui_state *s);
+/* tab switch: drops the levels and loads the tab's first page */
+int ui_open_tab(struct ui_state *s, int tab);
+/* loads the next page when the cursor gets near the end of what is loaded */
+void ui_ensure_loaded(struct ui_state *s);
+
+void ui_draw_message(struct osd *d, const char *title, const char *lines);
+void ui_draw_playing(struct osd *d, const char *title);
+void ui_reset_cache(void);
+
+#endif

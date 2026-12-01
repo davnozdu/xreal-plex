@@ -1,0 +1,693 @@
+/* Plex client: HTTP/1.0 over plain TCP, a tiny XML scanner and the few API calls
+ * the glasses need. Everything is synchronous with short timeouts: the UI calls it
+ * between key presses. */
+
+#include "plex.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef PLEX_LOG
+#define PLEX_LOG "/usrdata/opt/var/log/plex.log"
+#endif
+
+#define MAX_URLS 8
+#define MAX_BODY (6 * 1024 * 1024)
+
+static char token[64];
+static char client_id[48] = "xreal-glasses";
+static char urls[MAX_URLS][64];
+static int url_count;
+static int current = -1;
+static int bitrate = 8000;
+static char resolution[16] = "1920x1080";
+
+void plex_log(const char *fmt, ...) {
+    FILE *f = fopen(PLEX_LOG, "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void copy(char *dst, size_t size, const char *src) {
+    if (!size) return;
+    size_t n = strlen(src);
+    if (n >= size) n = size - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* ------------------------------------------------------------------ config */
+
+int plex_init(void) {
+    token[0] = '\0';
+    url_count = 0;
+    current = -1;
+    FILE *f = fopen(PLEX_CONF, "r");
+    if (!f) return -1;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq || line[0] == '#') continue;
+        *eq = '\0';
+        const char *v = eq + 1;
+        if (!strcmp(line, "TOKEN")) copy(token, sizeof(token), v);
+        else if (!strcmp(line, "CLIENT")) copy(client_id, sizeof(client_id), v);
+        else if (!strcmp(line, "BITRATE")) { int b = atoi(v); if (b >= 500 && b <= 80000) bitrate = b; }
+        else if (!strcmp(line, "RESOLUTION")) copy(resolution, sizeof(resolution), v);
+        else if (!strcmp(line, "URL") && url_count < MAX_URLS && !strncmp(v, "http://", 7))
+            copy(urls[url_count++], sizeof(urls[0]), v);
+    }
+    fclose(f);
+    plex_log("conf: token=%s urls=%d bitrate=%d", token[0] ? "yes" : "no", url_count, bitrate);
+    return token[0] && url_count ? 0 : -1;
+}
+
+const char *plex_server(void) { return current >= 0 ? urls[current] : ""; }
+
+/* -------------------------------------------------------------------- http */
+
+struct http_reply {
+    int status;
+    char *body;
+    int len;
+};
+
+static int parse_base(const char *base, struct sockaddr_in *addr, char *host, size_t host_size) {
+    if (strncmp(base, "http://", 7)) return -1;
+    const char *h = base + 7;
+    const char *colon = strchr(h, ':');
+    const char *slash = strchr(h, '/');
+    size_t hl = colon ? (size_t)(colon - h) : slash ? (size_t)(slash - h) : strlen(h);
+    if (hl == 0 || hl >= host_size) return -1;
+    memcpy(host, h, hl);
+    host[hl] = '\0';
+    int port = colon ? atoi(colon + 1) : 80;
+    memset(addr, 0, sizeof(*addr));
+    addr->sin_family = AF_INET;
+    addr->sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr->sin_addr) != 1) return -1;   /* addresses only, no DNS */
+    return 0;
+}
+
+static int connect_to(const struct sockaddr_in *addr, int timeout_ms) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    if (connect(fd, (const struct sockaddr *)addr, sizeof(*addr)) != 0 && errno != EINPROGRESS) {
+        close(fd);
+        return -1;
+    }
+    struct pollfd p = {.fd = fd, .events = POLLOUT};
+    if (poll(&p, 1, timeout_ms) != 1) {
+        close(fd);
+        return -1;
+    }
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int send_all(int fd, const char *data, size_t len, int64_t deadline) {
+    while (len) {
+        ssize_t n = send(fd, data, len, MSG_NOSIGNAL);
+        if (n > 0) { data += n; len -= (size_t)n; continue; }
+        if (n < 0 && errno != EAGAIN && errno != EINTR) return -1;
+        struct pollfd p = {.fd = fd, .events = POLLOUT};
+        int left = (int)(deadline - now_ms());
+        if (left <= 0 || poll(&p, 1, left) <= 0) return -1;
+    }
+    return 0;
+}
+
+/* de-chunks in place, returns the new length */
+static int dechunk(char *body, int len) {
+    char *in = body, *out = body, *end = body + len;
+    while (in < end) {
+        long size = strtol(in, NULL, 16);
+        char *crlf = strstr(in, "\r\n");
+        if (!crlf || size <= 0) break;
+        in = crlf + 2;
+        if (in + size > end) size = end - in;
+        memmove(out, in, (size_t)size);
+        out += size;
+        in += size + 2;
+    }
+    *out = '\0';
+    return (int)(out - body);
+}
+
+static int http_get(const char *base, const char *path, struct http_reply *r, int timeout_ms, int max_body) {
+    memset(r, 0, sizeof(*r));
+    struct sockaddr_in addr;
+    char host[64];
+    if (parse_base(base, &addr, host, sizeof(host)) != 0) return -1;
+    int64_t deadline = now_ms() + timeout_ms;
+    int fd = connect_to(&addr, timeout_ms < 2500 ? timeout_ms : 2500);
+    if (fd < 0) return -1;
+
+    char req[1536];
+    int n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.0\r\nHost: %s:%d\r\nAccept: application/xml\r\n"
+                     "X-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nX-Plex-Product: XREAL Glasses\r\n"
+                     "X-Plex-Version: 0.1\r\nX-Plex-Platform: Generic\r\nX-Plex-Device: XREAL One Pro\r\n"
+                     "X-Plex-Device-Name: XREAL One Pro\r\nAccept-Language: ru\r\nConnection: close\r\n\r\n",
+                     path, host, ntohs(addr.sin_port), token, client_id);
+    if (n <= 0 || n >= (int)sizeof(req) || send_all(fd, req, (size_t)n, deadline) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    size_t cap = 64 * 1024, used = 0;
+    char *buf = malloc(cap);
+    if (!buf) { close(fd); return -1; }
+    for (;;) {
+        if (used + 4096 + 1 > cap) {
+            if (cap >= (size_t)max_body + 65536) break;
+            char *next = realloc(buf, cap * 2);
+            if (!next) break;
+            buf = next;
+            cap *= 2;
+        }
+        ssize_t got = read(fd, buf + used, cap - used - 1);
+        if (got > 0) { used += (size_t)got; continue; }
+        if (got == 0) break;
+        if (errno != EAGAIN && errno != EINTR) break;
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        int left = (int)(deadline - now_ms());
+        if (left <= 0 || poll(&p, 1, left) <= 0) { used = 0; break; }
+    }
+    close(fd);
+    buf[used] = '\0';
+    char *head_end = used ? strstr(buf, "\r\n\r\n") : NULL;
+    if (!head_end || strncmp(buf, "HTTP/1.", 7)) {
+        free(buf);
+        return -1;
+    }
+    r->status = atoi(buf + 9);
+    *head_end = '\0';
+    int chunked = strstr(buf, "chunked") != NULL;
+    char *body = head_end + 4;
+    int len = (int)(used - (size_t)(body - buf));
+    memmove(buf, body, (size_t)len);
+    buf[len] = '\0';
+    if (chunked) len = dechunk(buf, len);
+    r->body = buf;
+    r->len = len;
+    return 0;
+}
+
+int plex_connect(void) {
+    if (current >= 0) return 0;
+    for (int i = 0; i < url_count; i++) {
+        struct http_reply r;
+        int64_t t0 = now_ms();
+        if (http_get(urls[i], "/identity", &r, 2000, 65536) == 0) {
+            int status = r.status;
+            free(r.body);
+            plex_log("server %s: HTTP %d in %d ms", urls[i], status, (int)(now_ms() - t0));
+            if (status == 200) {
+                current = i;
+                return 0;
+            }
+        } else {
+            plex_log("server %s: no answer", urls[i]);
+        }
+    }
+    return -1;
+}
+
+static int api_get(const char *path, struct http_reply *r, int timeout_ms) {
+    if (plex_connect() != 0) return -1;
+    int64_t t0 = now_ms();
+    if (http_get(urls[current], path, r, timeout_ms, MAX_BODY) != 0) {
+        plex_log("GET %s failed", path);
+        current = -1;    /* try the other addresses next time */
+        return -1;
+    }
+    plex_log("GET %s -> %d, %d bytes, %d ms", path, r->status, r->len, (int)(now_ms() - t0));
+    if (r->status != 200) {
+        free(r->body);
+        r->body = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------------------- url */
+
+static void url_encode(char *out, size_t size, const char *in) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p && o + 4 < size; p++) {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+            *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+            out[o++] = (char)*p;
+        } else {
+            out[o++] = '%';
+            out[o++] = hex[*p >> 4];
+            out[o++] = hex[*p & 15];
+        }
+    }
+    out[o] = '\0';
+}
+
+/* ---------------------------------------------------------------------- xml */
+
+struct tag {
+    const char *start, *end;   /* inside the angle brackets */
+    char name[24];
+    int closing, self_closing;
+};
+
+static const char *next_tag(const char *p, struct tag *t) {
+    for (;;) {
+        p = strchr(p, '<');
+        if (!p) return NULL;
+        if (p[1] == '?' || p[1] == '!') {
+            const char *e = strchr(p, '>');
+            if (!e) return NULL;
+            p = e + 1;
+            continue;
+        }
+        break;
+    }
+    const char *e = p + 1;
+    int quote = 0;
+    while (*e && (quote || *e != '>')) {
+        if (*e == '"') quote = !quote;
+        e++;
+    }
+    if (!*e) return NULL;
+    t->start = p + 1;
+    t->end = e;
+    t->closing = t->start[0] == '/';
+    t->self_closing = e[-1] == '/';
+    const char *n = t->start + (t->closing ? 1 : 0);
+    size_t i = 0;
+    while (n < e && *n != ' ' && *n != '/' && *n != '\n' && *n != '\t' && i + 1 < sizeof(t->name)) t->name[i++] = *n++;
+    t->name[i] = '\0';
+    return e + 1;
+}
+
+static void put_utf8(char **o, char *end, unsigned cp) {
+    char tmp[4];
+    int n;
+    if (cp < 0x80) { tmp[0] = (char)cp; n = 1; }
+    else if (cp < 0x800) { tmp[0] = (char)(0xc0 | (cp >> 6)); tmp[1] = (char)(0x80 | (cp & 0x3f)); n = 2; }
+    else if (cp < 0x10000) {
+        tmp[0] = (char)(0xe0 | (cp >> 12)); tmp[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
+        tmp[2] = (char)(0x80 | (cp & 0x3f)); n = 3;
+    } else {
+        tmp[0] = (char)(0xf0 | (cp >> 18)); tmp[1] = (char)(0x80 | ((cp >> 12) & 0x3f));
+        tmp[2] = (char)(0x80 | ((cp >> 6) & 0x3f)); tmp[3] = (char)(0x80 | (cp & 0x3f)); n = 4;
+    }
+    if (*o + n >= end) return;
+    memcpy(*o, tmp, (size_t)n);
+    *o += n;
+}
+
+/* attribute value with entities decoded; "" when missing */
+static int attr(const struct tag *t, const char *name, char *out, size_t size) {
+    size_t nl = strlen(name);
+    out[0] = '\0';
+    for (const char *p = t->start; p + nl + 2 < t->end; p++) {
+        if ((p[-1] != ' ' && p[-1] != '\n' && p[-1] != '\t') || strncmp(p, name, nl) || p[nl] != '=' || p[nl + 1] != '"')
+            continue;
+        const char *v = p + nl + 2;
+        char *o = out, *end = out + size - 1;
+        while (v < t->end && *v != '"' && o < end) {
+            if (*v == '&') {
+                const char *semi = v;
+                while (semi < t->end && *semi != ';' && semi - v < 10) semi++;
+                if (*semi == ';') {
+                    if (v[1] == '#') {
+                        unsigned cp = v[2] == 'x' ? (unsigned)strtol(v + 3, NULL, 16) : (unsigned)strtol(v + 2, NULL, 10);
+                        put_utf8(&o, end, cp);
+                    } else if (!strncmp(v, "&amp;", 5)) *o++ = '&';
+                    else if (!strncmp(v, "&lt;", 4)) *o++ = '<';
+                    else if (!strncmp(v, "&gt;", 4)) *o++ = '>';
+                    else if (!strncmp(v, "&quot;", 6)) *o++ = '"';
+                    else if (!strncmp(v, "&apos;", 6)) *o++ = '\'';
+                    v = semi + 1;
+                    continue;
+                }
+            }
+            if (*v == '\n' || *v == '\r' || *v == '\t') { *o++ = ' '; v++; continue; }
+            *o++ = *v++;
+        }
+        *o = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+static long attr_long(const struct tag *t, const char *name) {
+    char v[32];
+    attr(t, name, v, sizeof(v));
+    return strtol(v, NULL, 10);
+}
+
+static long long attr_ll(const struct tag *t, const char *name) {
+    char v[32];
+    attr(t, name, v, sizeof(v));
+    return strtoll(v, NULL, 10);
+}
+
+static void format_duration(char *out, size_t size, int64_t ms) {
+    int min = (int)((ms + 30000) / 60000);
+    if (min >= 60) snprintf(out, size, "%dh %02dm", min / 60, min % 60);
+    else snprintf(out, size, "%d min", min);
+}
+
+static void join(char *out, size_t size, const char *a, const char *b) {
+    if (!b[0]) return;
+    size_t n = strlen(out);
+    snprintf(out + n, size - n, "%s%s%s", n ? " · " : "", a, b);
+}
+
+static void fill_item(const struct tag *t, struct plex_item *it, const char *list_path) {
+    char type[16], v[160];
+    memset(it, 0, sizeof(*it));
+    attr(t, "type", type, sizeof(type));
+    attr(t, "ratingKey", it->rating_key, sizeof(it->rating_key));
+    it->year = (int)attr_long(t, "year");
+    it->duration_ms = attr_ll(t, "duration");
+    it->offset_ms = attr_ll(t, "viewOffset");
+    it->viewed = attr_long(t, "viewCount") > 0;
+    it->leaves = (int)attr_long(t, "leafCount");
+    it->viewed_leaves = (int)attr_long(t, "viewedLeafCount");
+    attr(t, "audienceRating", v, sizeof(v));
+    if (!v[0]) attr(t, "rating", v, sizeof(v));
+    it->rating10 = v[0] ? (int)(strtod(v, NULL) * 10 + 0.5) : 0;
+
+    if (!strcmp(type, "movie")) it->kind = PK_MOVIE;
+    else if (!strcmp(type, "show")) it->kind = PK_SHOW;
+    else if (!strcmp(type, "season")) it->kind = PK_SEASON;
+    else if (!strcmp(type, "episode")) it->kind = PK_EPISODE;
+    else if (!strcmp(t->name, "Directory")) it->kind = PK_DIR;
+    else it->kind = PK_OTHER;
+
+    attr(t, "title", it->title, sizeof(it->title));
+    attr(t, "thumb", it->thumb, sizeof(it->thumb));
+    char dur[24] = "";
+    if (it->duration_ms > 0) format_duration(dur, sizeof(dur), it->duration_ms);
+
+    if (it->kind == PK_EPISODE && list_path && strstr(list_path, "/children")) {
+        /* inside its season: the episode itself is the card */
+        char ep[140];
+        snprintf(ep, sizeof(ep), "%ld. %s", attr_long(t, "index"), it->title);
+        copy(it->title, sizeof(it->title), ep);
+        join(it->sub, sizeof(it->sub), "", dur);
+    } else if (it->kind == PK_EPISODE) {
+        char show[112], ep[112];
+        attr(t, "grandparentTitle", show, sizeof(show));
+        snprintf(ep, sizeof(ep), "S%ld E%ld", attr_long(t, "parentIndex"), attr_long(t, "index"));
+        join(it->sub, sizeof(it->sub), "", ep);
+        join(it->sub, sizeof(it->sub), "", it->title);
+        if (show[0]) copy(it->title, sizeof(it->title), show);
+        attr(t, "grandparentThumb", v, sizeof(v));
+        if (!v[0]) attr(t, "parentThumb", v, sizeof(v));
+        if (v[0]) copy(it->thumb, sizeof(it->thumb), v);
+    } else if (it->kind == PK_SEASON) {
+        char show[112];
+        attr(t, "parentTitle", show, sizeof(show));
+        if (list_path && !strstr(list_path, "/children") && show[0]) {
+            /* a season outside its show (recently added): name the show */
+            char s[112];
+            snprintf(s, sizeof(s), "%s", it->title);
+            copy(it->title, sizeof(it->title), show);
+            join(it->sub, sizeof(it->sub), "", s);
+        }
+        if (it->leaves) { snprintf(v, sizeof(v), "%d episodes", it->leaves); join(it->sub, sizeof(it->sub), "", v); }
+        if (!it->thumb[0]) attr(t, "parentThumb", it->thumb, sizeof(it->thumb));
+    } else if (it->kind == PK_SHOW) {
+        if (it->year) { snprintf(v, sizeof(v), "%d", it->year); join(it->sub, sizeof(it->sub), "", v); }
+        if (it->leaves) { snprintf(v, sizeof(v), "%d episodes", it->leaves); join(it->sub, sizeof(it->sub), "", v); }
+    } else {
+        if (it->year) { snprintf(v, sizeof(v), "%d", it->year); join(it->sub, sizeof(it->sub), "", v); }
+        join(it->sub, sizeof(it->sub), "", dur);
+    }
+
+    if (it->kind == PK_MOVIE || it->kind == PK_EPISODE || it->kind == PK_OTHER) {
+        snprintf(it->key, sizeof(it->key), "/library/metadata/%s", it->rating_key);
+    } else {
+        attr(t, "key", v, sizeof(v));
+        if (v[0] == '/') copy(it->key, sizeof(it->key), v);
+        else if (list_path) {
+            char base[160];
+            copy(base, sizeof(base), list_path);
+            char *q = strchr(base, '?');
+            if (q) *q = '\0';
+            snprintf(it->key, sizeof(it->key), "%s/%s", base, v);
+        }
+    }
+}
+
+/* ----------------------------------------------------------------------- api */
+
+int plex_tabs(struct plex_tab *tabs, int max) {
+    int n = 0;
+    if (n < max) {
+        copy(tabs[n].title, sizeof(tabs[n].title), "Continue");
+        copy(tabs[n].path, sizeof(tabs[n].path), "/hubs/continueWatching/items");
+        n++;
+    }
+    struct http_reply r;
+    if (api_get("/library/sections", &r, 6000) == 0) {
+        struct tag t;
+        for (const char *p = r.body; n < max - 1 && (p = next_tag(p, &t));) {
+            if (t.closing || strcmp(t.name, "Directory")) continue;
+            char type[16], key[16];
+            attr(&t, "type", type, sizeof(type));
+            if (strcmp(type, "movie") && strcmp(type, "show")) continue;
+            attr(&t, "key", key, sizeof(key));
+            attr(&t, "title", tabs[n].title, sizeof(tabs[n].title));
+            snprintf(tabs[n].path, sizeof(tabs[n].path), "/library/sections/%s/all?sort=titleSort", key);
+            n++;
+        }
+        free(r.body);
+    } else {
+        return -1;
+    }
+    if (n < max) {
+        copy(tabs[n].title, sizeof(tabs[n].title), "Recently added");
+        copy(tabs[n].path, sizeof(tabs[n].path), "/library/recentlyAdded");
+        n++;
+    }
+    return n;
+}
+
+void plex_list_reset(struct plex_list *l, const char *path) {
+    l->count = 0;
+    l->total = -1;
+    copy(l->path, sizeof(l->path), path);
+}
+
+void plex_list_free(struct plex_list *l) {
+    free(l->items);
+    memset(l, 0, sizeof(*l));
+}
+
+int plex_list_more(struct plex_list *l, int size) {
+    if (l->total >= 0 && l->count >= l->total) return 0;
+    char path[256];
+    snprintf(path, sizeof(path), "%s%cX-Plex-Container-Start=%d&X-Plex-Container-Size=%d",
+             l->path, strchr(l->path, '?') ? '&' : '?', l->count, size);
+    struct http_reply r;
+    if (api_get(path, &r, 10000) != 0) return -1;
+    int depth = 0, added = 0;
+    struct tag t;
+    for (const char *p = r.body; (p = next_tag(p, &t));) {
+        if (t.closing) { depth--; continue; }
+        if (depth == 0 && !strcmp(t.name, "MediaContainer")) {
+            long total = attr_long(&t, "totalSize");
+            long sz = attr_long(&t, "size");
+            l->total = total > 0 ? (int)total : -2;
+            if (total <= 0 && sz < size) l->total = l->count + (int)sz;
+        } else if (depth == 1 && (!strcmp(t.name, "Directory") || !strcmp(t.name, "Video"))) {
+            if (l->count == l->cap) {
+                int cap = l->cap ? l->cap * 2 : 64;
+                struct plex_item *next = realloc(l->items, (size_t)cap * sizeof(*next));
+                if (!next) break;
+                l->items = next;
+                l->cap = cap;
+            }
+            fill_item(&t, &l->items[l->count], l->path);
+            if (l->items[l->count].kind != PK_OTHER || !strcmp(t.name, "Video")) {
+                l->count++;
+                added++;
+            }
+        }
+        if (!t.self_closing) depth++;
+    }
+    free(r.body);
+    if (l->total == -2) l->total = added < size ? l->count : -1;
+    return added;
+}
+
+int plex_details(const char *rating_key, struct plex_details *d) {
+    memset(d, 0, sizeof(*d));
+    char path[96];
+    snprintf(path, sizeof(path), "/library/metadata/%s", rating_key);
+    struct http_reply r;
+    if (api_get(path, &r, 8000) != 0) return -1;
+    int depth = 0, found = 0, genres = 0, in_media = 0;
+    char genre_line[96] = "", media[48] = "";
+    struct tag t;
+    for (const char *p = r.body; (p = next_tag(p, &t));) {
+        if (t.closing) { depth--; continue; }
+        if (depth == 1 && !found && (!strcmp(t.name, "Video") || !strcmp(t.name, "Directory"))) {
+            found = 1;
+            fill_item(&t, &d->item, path);
+            attr(&t, "summary", d->summary, sizeof(d->summary));
+            char title[112], v[112];
+            attr(&t, "title", title, sizeof(title));
+            if (d->item.kind == PK_EPISODE) {
+                snprintf(d->heading, sizeof(d->heading), "%s - %s", d->item.title, title);
+                snprintf(v, sizeof(v), "S%ld E%ld", attr_long(&t, "parentIndex"), attr_long(&t, "index"));
+                join(d->info, sizeof(d->info), "", v);
+            } else {
+                copy(d->heading, sizeof(d->heading), title);
+            }
+            if (d->item.year) { snprintf(v, sizeof(v), "%d", d->item.year); join(d->info, sizeof(d->info), "", v); }
+            if (d->item.duration_ms > 0) { format_duration(v, sizeof(v), d->item.duration_ms); join(d->info, sizeof(d->info), "", v); }
+            if (d->item.rating10) { snprintf(v, sizeof(v), "%d.%d", d->item.rating10 / 10, d->item.rating10 % 10); join(d->info, sizeof(d->info), "", v); }
+        } else if (found && depth == 2 && !strcmp(t.name, "Genre") && genres < 3) {
+            char g[40];
+            attr(&t, "tag", g, sizeof(g));
+            size_t n = strlen(genre_line);
+            snprintf(genre_line + n, sizeof(genre_line) - n, "%s%s", genres ? ", " : "", g);
+            genres++;
+        } else if (found && depth == 2 && !strcmp(t.name, "Media") && !in_media) {
+            char res[16], codec[16];
+            attr(&t, "videoResolution", res, sizeof(res));
+            attr(&t, "videoCodec", codec, sizeof(codec));
+            for (char *c = codec; *c; c++) if (*c >= 'a' && *c <= 'z') *c = (char)(*c - 32);
+            snprintf(media, sizeof(media), "%s%s %s", res, (res[0] >= '0' && res[0] <= '9') ? "p" : "", codec);
+            in_media = 1;
+        }
+        if (!t.self_closing) depth++;
+    }
+    free(r.body);
+    if (!found) return -1;
+    join(d->info, sizeof(d->info), "", genre_line);
+    join(d->info, sizeof(d->info), "", media);
+    return 0;
+}
+
+static uint32_t fnv(const char *s, uint32_t h) {
+    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h;
+}
+
+int plex_image(const char *thumb, int w, int h, char *out, size_t out_size) {
+    if (!thumb || !thumb[0]) return -1;
+    char key[160];
+    snprintf(key, sizeof(key), "%s@%dx%d", thumb, w, h);
+    mkdir(PLEX_CACHE, 0755);
+    mkdir(PLEX_CACHE "/img", 0755);
+    snprintf(out, out_size, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
+    if (access(out, R_OK) == 0) return 0;
+    char enc[256], path[400];
+    url_encode(enc, sizeof(enc), thumb);
+    snprintf(path, sizeof(path), "/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=%s", w, h, enc);
+    struct http_reply r;
+    if (api_get(path, &r, 6000) != 0) return -1;
+    char tmp[200];
+    snprintf(tmp, sizeof(tmp), "%s.part", out);
+    FILE *f = fopen(tmp, "wb");
+    int ok = f && fwrite(r.body, 1, (size_t)r.len, f) == (size_t)r.len;
+    if (f) fclose(f);
+    free(r.body);
+    if (!ok || rename(tmp, out) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+void plex_new_session(char out[33]) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned char raw[16] = {0};
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) { (void)!read(fd, raw, sizeof(raw)); close(fd); }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    raw[0] ^= (unsigned char)ts.tv_nsec;
+    for (int i = 0; i < 16; i++) { out[i * 2] = hex[raw[i] >> 4]; out[i * 2 + 1] = hex[raw[i] & 15]; }
+    out[32] = '\0';
+}
+
+/* What the glasses can play: HLS (MPEG-TS) with H.264 8-bit up to 1080p and AAC stereo.
+ * Plex copies a stream that already fits (direct stream) and converts the rest. */
+static const char PROFILE[] =
+    "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)"
+    "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.width&value=1920)"
+    "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.height&value=1080)"
+    "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.bitDepth&value=8)"
+    "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.level&value=42)"
+    "+add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&name=audio.channels&value=2)";
+
+void plex_stream_url(char *out, size_t size, const char *rating_key, const char *session) {
+    char profile[sizeof(PROFILE) * 3], path[64], enc_path[96];
+    url_encode(profile, sizeof(profile), PROFILE);
+    snprintf(path, sizeof(path), "/library/metadata/%s", rating_key);
+    url_encode(enc_path, sizeof(enc_path), path);
+    snprintf(out, size,
+             "%s/video/:/transcode/universal/start.m3u8?path=%s&mediaIndex=0&partIndex=0&protocol=hls"
+             "&fastSeek=1&directPlay=0&directStream=1&directStreamAudio=0&videoQuality=100"
+             "&maxVideoBitrate=%d&videoResolution=%s&subtitles=burn&audioBoost=100&location=lan"
+             "&session=%s&X-Plex-Session-Identifier=%s&X-Plex-Client-Identifier=%s"
+             "&X-Plex-Product=XREAL%%20Glasses&X-Plex-Platform=Generic&X-Plex-Device=XREAL%%20One%%20Pro"
+             "&X-Plex-Client-Profile-Extra=%s&X-Plex-Token=%s",
+             plex_server(), enc_path, bitrate, resolution, session, session, client_id, profile, token);
+}
+
+void plex_timeline(const char *rating_key, const char *state, int64_t time_ms, int64_t duration_ms,
+                   const char *session) {
+    char path[400];
+    snprintf(path, sizeof(path),
+             "/:/timeline?ratingKey=%s&key=%%2Flibrary%%2Fmetadata%%2F%s&state=%s&time=%lld&duration=%lld"
+             "&X-Plex-Session-Identifier=%s",
+             rating_key, rating_key, state, (long long)time_ms, (long long)duration_ms, session);
+    struct http_reply r;
+    if (current >= 0 && http_get(urls[current], path, &r, 1500, 65536) == 0) {
+        plex_log("timeline %s %s %lld/%lld -> %d", rating_key, state, (long long)time_ms, (long long)duration_ms, r.status);
+        free(r.body);
+    }
+}
+
+void plex_stop(const char *session) {
+    char path[160];
+    snprintf(path, sizeof(path), "/video/:/transcode/universal/stop?session=%s", session);
+    struct http_reply r;
+    if (current >= 0 && http_get(urls[current], path, &r, 1500, 65536) == 0) free(r.body);
+}

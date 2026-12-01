@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Cross-builds xreal_plex for the XREAL One Pro (aarch64, glibc 2.25).
+
+Same scheme as xreal-launcher: the linker sees generated stub libraries (GLIBC_2.17
+versions) instead of the target sysroot, so the binary runs on the device's old glibc.
+The stubs are generated from the objects' undefined symbols.
+"""
+import argparse
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SOURCES = ['main.c', 'plex.c', 'ui.c', 'osd.c', 'keys.c']
+LIBDL = {'dlopen', 'dlsym', 'dlerror', 'dlclose'}
+LIBM = {'pow', 'powf', 'ldexp', 'floor', 'floorf', 'ceil', 'ceilf', 'sqrt', 'sqrtf', 'exp', 'expf',
+        'log', 'logf', 'fmod', 'fmodf', 'cos', 'cosf', 'sin', 'sinf', 'atan2', 'atan2f', 'frexp'}
+DATA = {'stdout', 'stderr', 'stdin'}
+
+CRT_START = r"""
+extern int main(int argc, char **argv);
+extern int __libc_start_main(int (*m)(int, char **), int argc, char **argv,
+                             void (*init)(void), void (*fini)(void),
+                             void (*rtld_fini)(void), void *stack_end);
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile(
+        "mov x29, #0\n" "mov x30, #0\n" "ldr x1, [sp]\n" "add x2, sp, #8\n"
+        "adrp x0, main\n" "add x0, x0, :lo12:main\n"
+        "mov x3, #0\n" "mov x4, #0\n" "mov x5, #0\n" "mov x6, sp\n"
+        "b __libc_start_main\n");
+}
+"""
+
+CFLAGS = ['--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-Wall', '-Wextra', '-Werror',
+          '-mcpu=cortex-a53', '-mfix-cortex-a53-835769', '-fno-stack-protector']
+
+
+def make_stub(clang, out_dir, soname, symbols):
+    stem = out_dir / soname.replace('.', '_')
+    body = ''.join(f'void *{s};\n' if s in DATA else f'void {s}(void) {{}}\n' for s in sorted(symbols))
+    stem.with_suffix('.c').write_text(body or 'void __xreal_unused(void) {}\n')
+    names = ' '.join(f'{s};' for s in sorted(symbols)) or '__xreal_unused;'
+    stem.with_suffix('.map').write_text(f'GLIBC_2.17 {{ global: {names} local: *; }};\n')
+    subprocess.run([clang, '--target=aarch64-linux-gnu', '-shared', '-nostdlib', '-fPIC', '-fno-builtin', '-w',
+                    '-fuse-ld=lld', str(stem.with_suffix('.c')), f'-Wl,-soname,{soname}',
+                    f'-Wl,--version-script,{stem.with_suffix(".map")}', '-o', str(out_dir / soname)], check=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--clang', default='clang')
+    p.add_argument('--nm', default='llvm-nm')
+    p.add_argument('--sysroot', default='/usr/aarch64-linux-gnu')
+    p.add_argument('--output', type=Path, default=ROOT / 'dist/xreal_plex')
+    args = p.parse_args()
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        crt = td / 'crt_start.c'
+        crt.write_text(CRT_START)
+        objects = []
+        for src in [crt] + [ROOT / 'src' / s for s in SOURCES]:
+            obj = td / (Path(src).stem + '.o')
+            subprocess.run([args.clang, *CFLAGS, '-isystem', f'{args.sysroot}/include', '-c', str(src),
+                            '-o', str(obj)], check=True)
+            objects.append(obj)
+
+        defined, undefined = set(), set()
+        for obj in objects:
+            for line in subprocess.run([args.nm, str(obj)], check=True, capture_output=True,
+                                       text=True).stdout.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == 'U':
+                    undefined.add(parts[1])
+                elif len(parts) == 3:
+                    defined.add(parts[2])
+        need = undefined - defined
+        print('imports:', ' '.join(sorted(need)))
+        stubs = td / 'stubs'
+        stubs.mkdir()
+        libs = {
+            'libdl.so.2': {s for s in need if s in LIBDL},
+            'libm.so.6': {s for s in need if s in LIBM},
+        }
+        libs['libc.so.6'] = need - libs['libdl.so.2'] - libs['libm.so.6']
+        for soname, syms in libs.items():
+            make_stub(args.clang, stubs, soname, syms)
+
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([args.clang, '--target=aarch64-linux-gnu', '-nostdlib', '-fuse-ld=lld',
+                        '-Wl,--fix-cortex-a53-843419',
+                        '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
+                        '-Wl,--disable-new-dtags,-rpath,/lib:/usr/lib', '-Wl,--no-undefined',
+                        *map(str, objects), '-L', str(stubs), *[f'-l:{s}' for s in libs], '-o', str(args.output)],
+                       check=True)
+    print(f'Built {args.output} ({args.output.stat().st_size} bytes)')
+
+
+if __name__ == '__main__':
+    main()
