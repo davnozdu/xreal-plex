@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int write_bmp(const char *path, const uint32_t *px, int w, int h) {
     FILE *f = fopen(path, "wb");
@@ -37,6 +38,7 @@ int main(int argc, char **argv) {
     struct osd d;
     osd_init_headless(&d, buf, 1920, 1080, 0);
     char path[512];
+    if (argc > 4 && !strcmp(argv[4], "yt")) { plex_set_youtube(1); ui_set_youtube(); }
 
     if (argc > 2 && !strcmp(argv[2], "login")) {
         plex_init();
@@ -71,7 +73,7 @@ int main(int argc, char **argv) {
     printf("more %d\n", plex_list_more(&s.levels[0].list, 60));
     s.focus = FOCUS_GRID;
     s.levels[0].cursor = argc > 3 ? atoi(argv[3]) : 0;
-    ui_load_posters(&s, NULL);
+    for (int i = 0; i < 40; i++) { ui_load_posters(&s, NULL); usleep(200000); }
     ui_draw_browser(&d, &s);
     snprintf(path, sizeof(path), "%s/grid.bmp", out);
     write_bmp(path, buf, 1920, 1080);
@@ -80,7 +82,7 @@ int main(int argc, char **argv) {
     printf("selected %s | %s | kind %d key %s\n", it->title, it->sub, it->kind, it->key);
     if (it->kind == PK_MOVIE || it->kind == PK_EPISODE) {
         static struct ui_details u;
-        if (plex_details(it->rating_key, &u.info) == 0) {
+        if (plex_is_youtube() ? (plex_yt_details(it, &u.info), 1) : plex_details(it->rating_key, &u.info) == 0) {
             ui_details_setup(&u);
             ui_load_details_poster(&u);
             ui_draw_details(&d, &u);
@@ -89,8 +91,8 @@ int main(int argc, char **argv) {
             char url[3000];
             char session[33];
             plex_new_session(session);
-            printf("prepare %d\n", plex_prepare_stream(it->rating_key, session));
-            plex_stream_url(url, sizeof(url), it->rating_key, session);
+            if (plex_is_youtube()) printf("yt play %d\n", plex_yt_play_url(it->rating_key, url, sizeof(url)));
+            else { printf("prepare %d\n", plex_prepare_stream(it->rating_key, session)); plex_stream_url(url, sizeof(url), it->rating_key, session); }
             printf("url %zu chars\n%s\n", strlen(url), url);
         }
     } else {

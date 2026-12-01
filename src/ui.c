@@ -32,6 +32,19 @@
 #pragma clang diagnostic pop
 
 #define CACHE_SLOTS 28
+
+int ui_cols = 6, ui_rows = 2, ui_poster_w = 240, ui_poster_h = 360;
+const char *ui_brand = "PLEX", *ui_login_title = "Sign in to Plex", *ui_login_site = "plex.tv/link";
+
+void ui_set_youtube(void) {
+    ui_cols = 4;
+    ui_rows = 3;
+    ui_poster_w = 400;
+    ui_poster_h = 225;
+    ui_brand = "YOUTUBE";
+    ui_login_title = "Sign in to YouTube";
+    ui_login_site = "youtube.com/activate";
+}
 #define BIG_W 400
 #define BIG_H 600
 
@@ -271,8 +284,8 @@ void ui_draw_browser(struct osd *d, struct ui_state *s) {
     osd_box(d, 0, 0, d->width, d->height, 10, 10, 14);
     /* tabs */
     osd_box(d, 0, 0, d->width, 84, 22, 24, 30);
-    osd_text(d, 40, 18, "PLEX", 3, 4);
-    int x = 200;
+    osd_text(d, 40, 18, ui_brand, 3, 8);
+    int x = 60 + (int)strlen(ui_brand) * 24 + 40;
     for (int i = 0; i < s->tab_count; i++) {
         int w = utf8_len(s->tabs[i].title) * 16 + 40;
         int active = i == s->tab;
@@ -307,7 +320,7 @@ void ui_draw_browser(struct osd *d, struct ui_state *s) {
             int idx = page * UI_PER_PAGE + i;
             if (idx >= lv->list.count) break;
             int cx = 120 + (i % UI_COLS) * (UI_POSTER_W + gap_x);
-            int cy = y0 + (i / UI_COLS) * (UI_POSTER_H + 58 + 28);
+            int cy = y0 + (i / UI_COLS) * (UI_POSTER_H + 58 + (UI_ROWS > 2 ? 8 : 28));
             draw_card(d, &lv->list.items[idx], cx, cy, s->focus == FOCUS_GRID && idx == lv->cursor, idx);
         }
     }
@@ -566,14 +579,14 @@ void ui_draw_login(struct osd *d, const char *code, const char *qr_file, const c
     }
     osd_box(d, 0, 0, d->width, d->height, 10, 10, 14);
     osd_box(d, 0, 0, d->width, 84, 22, 24, 30);
-    osd_text(d, 40, 18, "PLEX", 3, 4);
-    osd_text(d, 160, 170, "Sign in to Plex", 3, 40);
+    osd_text(d, 40, 18, ui_brand, 3, 8);
+    osd_text(d, 160, 170, ui_login_title, 3, 40);
     osd_text(d, 160, 260, "1. On your phone or computer open", 2, 60);
-    osd_box(d, 160, 310, 520, 76, 235, 160, 0);
-    osd_text(d, 184, 322, "plex.tv/link", 3, 20);
+    osd_box(d, 160, 310, (int)strlen(ui_login_site) * 24 + 48, 76, 235, 160, 0);
+    osd_text(d, 184, 322, ui_login_site, 3, 30);
     osd_text(d, 160, 420, "2. Sign in and enter this code:", 2, 60);
-    osd_box(d, 160, 476, 640, 200, 30, 32, 40);
-    if (code && code[0]) osd_text(d, 200, 512, code, 8, 8);
+    osd_box(d, 160, 476, 1000, 200, 30, 32, 40);
+    if (code && code[0]) osd_text(d, 200, 512, code, strlen(code) > 6 ? 6 : 8, 16);
     else osd_text(d, 200, 560, "...", 4, 8);
     osd_text(d, 160, 710, "The glasses continue on their own once the code is accepted.", 2, 80);
     if (status && status[0]) osd_text(d, 160, 760, status, 2, 90);
@@ -589,7 +602,7 @@ void ui_draw_login(struct osd *d, const char *code, const char *qr_file, const c
 void ui_draw_message(struct osd *d, const char *title, const char *lines) {
     osd_box(d, 0, 0, d->width, d->height, 10, 10, 14);
     osd_box(d, 0, 0, d->width, 84, 22, 24, 30);
-    osd_text(d, 40, 18, "PLEX", 3, 4);
+    osd_text(d, 40, 18, ui_brand, 3, 8);
     osd_text(d, 160, 300, title, 3, 40);
     int y = 380;
     const char *p = lines;

@@ -40,6 +40,11 @@ static int current = -1;
 static int bitrate = 8000;
 static char resolution[16] = "1920x1080";
 static int skip_intro = 1, autoplay = 1;
+static int yt_mode;
+#define YT_CONF "/usrdata/opt/var/youtube.conf"
+
+void plex_set_youtube(int on) { yt_mode = on; }
+int plex_is_youtube(void) { return yt_mode; }
 
 int plex_option(const char *name) {
     if (!strcmp(name, "SKIP_INTRO")) return skip_intro;
@@ -78,10 +83,13 @@ static void copy(char *dst, size_t size, const char *src) {
 
 /* ------------------------------------------------------------------ config */
 
+static int yt_init(void);
+
 int plex_init(void) {
     token[0] = '\0';
     url_count = 0;
     current = -1;
+    if (yt_mode) return yt_init();
     FILE *f = fopen(PLEX_CONF, "r");
     if (!f) return -1;
     char line[256];
@@ -369,7 +377,7 @@ int plex_connect(void) {
     for (int i = 0; i < url_count; i++) {
         struct http_reply r;
         int64_t t0 = now_ms();
-        if (http_get(urls[i], "/identity", &r, 1500, 65536) == 0) {
+        if (http_get(urls[i], yt_mode ? "/status" : "/identity", &r, 1500, 65536) == 0) {
             int status = r.status;
             free(r.body);
             plex_log("server %s: HTTP %d in %d ms", urls[i], status, (int)(now_ms() - t0));
@@ -562,6 +570,18 @@ static void fill_item(const struct tag *t, struct plex_item *it, const char *lis
     char dur[24] = "";
     if (it->duration_ms > 0) format_duration(dur, sizeof(dur), it->duration_ms);
 
+    if (yt_mode) {
+        attr(t, "summary", it->summary, sizeof(it->summary));
+        char ch[112];
+        attr(t, "grandparentTitle", ch, sizeof(ch));
+        join(it->sub, sizeof(it->sub), "", ch);
+        if (it->duration_ms > 0) join(it->sub, sizeof(it->sub), "", dur);
+        if (!ch[0]) join(it->sub, sizeof(it->sub), "", it->summary);
+        if (!strcmp(t->name, "Directory")) it->kind = PK_DIR;
+        attr(t, "key", v, sizeof(v));
+        if (it->kind == PK_DIR) copy(it->key, sizeof(it->key), v);
+        return;
+    }
     if (it->kind == PK_EPISODE && list_path && strstr(list_path, "/children")) {
         /* inside its season: the episode itself is the card */
         char ep[140];
@@ -617,6 +637,19 @@ static void fill_item(const struct tag *t, struct plex_item *it, const char *lis
 
 int plex_tabs(struct plex_tab *tabs, int max) {
     int n = 0;
+    if (yt_mode) {
+        struct http_reply r;
+        if (api_get("/tabs", &r, 8000) != 0) return -1;
+        struct tag t;
+        for (const char *p = r.body; n < max && (p = next_tag(p, &t));) {
+            if (t.closing || strcmp(t.name, "Directory")) continue;
+            attr(&t, "title", tabs[n].title, sizeof(tabs[n].title));
+            attr(&t, "key", tabs[n].path, sizeof(tabs[n].path));
+            if (tabs[n].title[0] && tabs[n].path[0]) n++;
+        }
+        free(r.body);
+        return n;
+    }
     if (n < max) {
         copy(tabs[n].title, sizeof(tabs[n].title), "Continue");
         copy(tabs[n].path, sizeof(tabs[n].path), "/hubs/continueWatching/items");
@@ -650,6 +683,7 @@ int plex_tabs(struct plex_tab *tabs, int max) {
 void plex_list_reset(struct plex_list *l, const char *path) {
     l->count = 0;
     l->total = -1;
+    l->next[0] = '\0';
     copy(l->path, sizeof(l->path), path);
 }
 
@@ -661,15 +695,24 @@ void plex_list_free(struct plex_list *l) {
 int plex_list_more(struct plex_list *l, int size) {
     if (l->total >= 0 && l->count >= l->total) return 0;
     char path[256];
-    snprintf(path, sizeof(path), "%s%cX-Plex-Container-Start=%d&X-Plex-Container-Size=%d",
-             l->path, strchr(l->path, '?') ? '&' : '?', l->count, size);
+    if (yt_mode) {
+        /* YouTube pages by "next" handles, not by offsets */
+        if (l->count > 0 && !l->next[0]) { l->total = l->count; return 0; }
+        copy(path, sizeof(path), l->count > 0 ? l->next : l->path);
+    } else {
+        snprintf(path, sizeof(path), "%s%cX-Plex-Container-Start=%d&X-Plex-Container-Size=%d",
+                 l->path, strchr(l->path, '?') ? '&' : '?', l->count, size);
+    }
     struct http_reply r;
     if (api_get(path, &r, 10000) != 0) return -1;
     int depth = 0, added = 0;
     struct tag t;
     for (const char *p = r.body; (p = next_tag(p, &t));) {
         if (t.closing) { depth--; continue; }
-        if (depth == 0 && !strcmp(t.name, "MediaContainer")) {
+        if (depth == 0 && !strcmp(t.name, "MediaContainer") && yt_mode) {
+            attr(&t, "next", l->next, sizeof(l->next));
+            l->total = -1;
+        } else if (depth == 0 && !strcmp(t.name, "MediaContainer")) {
             long total = attr_long(&t, "totalSize");
             long sz = attr_long(&t, "size");
             l->total = total > 0 ? (int)total : -2;
@@ -691,6 +734,7 @@ int plex_list_more(struct plex_list *l, int size) {
         if (!t.self_closing) depth++;
     }
     free(r.body);
+    if (yt_mode && !l->next[0]) l->total = l->count;
     if (l->total == -2) l->total = added < size ? l->count : -1;
     return added;
 }
@@ -772,8 +816,12 @@ int plex_image(const char *thumb, int w, int h, char *out, size_t out_size) {
     snprintf(out, out_size, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
     if (access(out, R_OK) == 0) return 0;
     char enc[256], path[400];
-    url_encode(enc, sizeof(enc), thumb);
-    snprintf(path, sizeof(path), "/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=%s", w, h, enc);
+    if (yt_mode) {
+        snprintf(path, sizeof(path), "%s&w=%d&h=%d", thumb, w, h);
+    } else {
+        url_encode(enc, sizeof(enc), thumb);
+        snprintf(path, sizeof(path), "/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=%s", w, h, enc);
+    }
     struct http_reply r;
     if (api_get(path, &r, 6000) != 0) return -1;
     char tmp[200];
@@ -1073,12 +1121,17 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
         snprintf(files[i], 200, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
         if (!thumbs[i][0]) { files[i][0] = '\0'; continue; }
         if (access(files[i], R_OK) == 0) { got++; continue; }
-        char enc[256];
-        url_encode(enc, sizeof(enc), thumbs[i]);
+        char enc[256], target[400];
+        if (yt_mode) {
+            snprintf(target, sizeof(target), "%s&w=%d&h=%d", thumbs[i], w, h);
+        } else {
+            url_encode(enc, sizeof(enc), thumbs[i]);
+            snprintf(target, sizeof(target), "/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=%s", w, h, enc);
+        }
         j->len = (size_t)snprintf(j->req, sizeof(j->req),
-                                  "GET /photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=%s HTTP/1.1\r\n"
+                                  "GET %s HTTP/1.1\r\n"
                                   "Host: %s:%d\r\nX-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nConnection: close\r\n\r\n",
-                                  w, h, enc, t.host, t.port, token, client_id);
+                                  target, t.host, t.port, token, client_id);
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
@@ -1145,4 +1198,82 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
         if (access(files[i], R_OK) != 0) files[i][0] = '\0';
     }
     return got;
+}
+
+/* ------------------------------------------------------------------- YouTube */
+
+/* youtube.conf (URL=http://nas:27200 lines); without it the Plex server's addresses
+ * with port 27200: the service runs on the same NAS */
+static int yt_init(void) {
+    FILE *f = fopen(YT_CONF, "r");
+    char line[256];
+    if (f) {
+        while (fgets(line, sizeof(line), f) && url_count < MAX_URLS) {
+            line[strcspn(line, "\r\n")] = '\0';
+            if (!strncmp(line, "URL=http://", 11)) copy(urls[url_count++], sizeof(urls[0]), line + 4);
+        }
+        fclose(f);
+    }
+    if (!url_count && (f = fopen(PLEX_CONF, "r"))) {
+        while (fgets(line, sizeof(line), f) && url_count < MAX_URLS) {
+            line[strcspn(line, "\r\n")] = '\0';
+            if (strncmp(line, "URL=http://", 11)) continue;
+            char host[64];
+            copy(host, sizeof(host), line + 11);
+            char *colon = strchr(host, ':');
+            if (colon) *colon = '\0';
+            if (!strncmp(host, "172.", 4)) continue;   /* container-internal */
+            snprintf(urls[url_count++], sizeof(urls[0]), "http://%s:27200", host);
+        }
+        fclose(f);
+    }
+    plex_log("youtube: %d addresses", url_count);
+    return url_count ? 0 : -1;
+}
+
+static int yt_attr_get(const char *path, const char *tagname, const char *name, char *out, size_t size, int timeout) {
+    struct http_reply r;
+    out[0] = '\0';
+    if (api_get(path, &r, timeout) != 0) return -1;
+    struct tag t;
+    for (const char *p = r.body; (p = next_tag(p, &t));)
+        if (!t.closing && !strcmp(t.name, tagname)) { attr(&t, name, out, size); break; }
+    free(r.body);
+    return 0;
+}
+
+int plex_yt_signed_in(void) {
+    char v[8];
+    if (yt_attr_get("/status", "Status", "signedIn", v, sizeof(v), 6000) != 0) return -1;
+    return v[0] == '1';
+}
+
+int plex_yt_signin_start(char *code, size_t size) {
+    if (yt_attr_get("/signin/start", "Signin", "code", code, size, 15000) != 0) return -1;
+    return code[0] ? 0 : -1;
+}
+
+int plex_yt_signin_poll(void) {
+    char v[16];
+    if (yt_attr_get("/signin/poll", "Signin", "state", v, sizeof(v), 15000) != 0) return 0;
+    if (!strcmp(v, "done")) return 1;
+    if (!strcmp(v, "expired") || !strcmp(v, "none")) return -1;
+    return 0;
+}
+
+int plex_yt_play_url(const char *video_id, char *url, size_t size) {
+    char path[64], v[200];
+    snprintf(path, sizeof(path), "/play/%s", video_id);
+    if (yt_attr_get(path, "Play", "video", v, sizeof(v), 30000) != 0 || !v[0]) return -1;
+    snprintf(url, size, "%s%s", plex_server(), v);
+    return 0;
+}
+
+void plex_yt_details(const struct plex_item *it, struct plex_details *d) {
+    memset(d, 0, sizeof(*d));
+    d->item = *it;
+    d->intro_start = d->intro_end = d->credits_start = -1;
+    copy(d->heading, sizeof(d->heading), it->title);
+    copy(d->info, sizeof(d->info), it->sub);
+    copy(d->summary, sizeof(d->summary), it->summary);
 }

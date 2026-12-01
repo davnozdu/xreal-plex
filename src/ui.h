@@ -6,11 +6,15 @@
 
 #define UI_MAX_TABS 12
 #define UI_MAX_DEPTH 8
-#define UI_COLS 6
-#define UI_ROWS 2
-#define UI_PER_PAGE (UI_COLS * UI_ROWS)
-#define UI_POSTER_W 240
-#define UI_POSTER_H 360
+/* Plex: 6x2 portrait posters; YouTube: 4x3 landscape thumbnails (12 per page both) */
+extern int ui_cols, ui_rows, ui_poster_w, ui_poster_h;
+extern const char *ui_brand, *ui_login_title, *ui_login_site;
+#define UI_COLS ui_cols
+#define UI_ROWS ui_rows
+#define UI_PER_PAGE 12
+#define UI_POSTER_W ui_poster_w
+#define UI_POSTER_H ui_poster_h
+void ui_set_youtube(void);
 
 enum { FOCUS_TABS, FOCUS_GRID };
 

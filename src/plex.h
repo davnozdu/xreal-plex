@@ -28,12 +28,14 @@ struct plex_item {
     char thumb[96];        /* poster path on the server */
     int64_t duration_ms, offset_ms;
     int year, rating10, viewed, leaves, viewed_leaves;
+    char summary[160];     /* YouTube: published / views line */
 };
 
 struct plex_list {
     struct plex_item *items;
     int count, cap, total;   /* total: what the server has, may be more than count */
     char path[160];
+    char next[200];          /* YouTube: the next page's path, empty at the end */
 };
 
 struct plex_details {
@@ -63,7 +65,16 @@ int plex_details(const char *rating_key, struct plex_details *d);
 int plex_next_episode(const struct plex_item *episode, char *rating_key, size_t size);
 /* fetches several posters at once into the cache; files[i][0] == 0 when one failed */
 int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[200]);
-int plex_option(const char *name);   /* SKIP_INTRO, AUTOPLAY from the conf (default 1) */
+int plex_option(const char *name);
+
+/* YouTube mode: the same client against the xreal-youtube service (port 27200) */
+void plex_set_youtube(int on);
+int plex_is_youtube(void);
+int plex_yt_signed_in(void);                     /* 1 yes, 0 no, -1 no answer */
+int plex_yt_signin_start(char *code, size_t size);
+int plex_yt_signin_poll(void);                   /* 1 done, 0 pending, -1 expired */
+int plex_yt_play_url(const char *video_id, char *url, size_t size);
+void plex_yt_details(const struct plex_item *it, struct plex_details *d);   /* SKIP_INTRO, AUTOPLAY from the conf (default 1) */
 /* poster as JPEG in the cache, path written to out; 0 = ok */
 void plex_image_path(const char *thumb, int w, int h, char *out, size_t out_size);
 int plex_image(const char *thumb, int w, int h, char *out, size_t out_size);

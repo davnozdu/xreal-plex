@@ -162,7 +162,8 @@ static void screen_close(void) {
 /* ------------------------------------------------------------------ playback */
 
 #define SESSION_FILE PLEX_CACHE "/session"
-#define PID_FILE "/tmp/xreal_plex.pid"
+static const char *pid_file = "/tmp/xreal_plex.pid";
+#define PID_FILE pid_file
 
 /* only one video at a time: any other xreal_miniplay is asked to stop, then killed */
 static int find_players(pid_t *out, int max) {
@@ -236,6 +237,14 @@ static int play(struct ui_details *u, int64_t start_ms) {
     plex_new_session(session);
     stop_other_players();
     ui_posters_stop();
+    int yt = plex_is_youtube();
+    if (yt) {
+        if (plex_yt_play_url(it->rating_key, url, sizeof(url)) != 0) {
+            plex_log("youtube: no stream for %s", it->rating_key);
+            return 0;
+        }
+        goto start_player;
+    }
     /* a session left over (killed player, crash) is closed on the server first */
     char last[40] = "";
     FILE *lf = fopen(SESSION_FILE, "r");
@@ -245,6 +254,7 @@ static int play(struct ui_details *u, int64_t start_ms) {
     if (lf) { fputs(session, lf); fclose(lf); }
     plex_prepare_stream(it->rating_key, session);
     plex_stream_url(url, sizeof(url), it->rating_key, session);
+start_player:
     plex_log("play %s from %lld ms, session %s (intro %lld-%lld, credits %lld)", it->rating_key, (long long)start_ms,
              session, (long long)info->intro_start, (long long)info->intro_end, (long long)info->credits_start);
 
@@ -319,7 +329,7 @@ static int play(struct ui_details *u, int64_t start_ms) {
             if (st.phase == PHASE_ENDED) finished = 1;
             int64_t now = now_ms();
             int phase = st.phase == PHASE_PAUSED ? PHASE_PAUSED : PHASE_PLAYING;
-            if (pos > 0 && (now - last_report > 10000 || phase != last_phase)) {
+            if (!yt && pos > 0 && (now - last_report > 10000 || phase != last_phase)) {
                 plex_timeline(it->rating_key, phase == PHASE_PAUSED ? "paused" : "playing", pos, st.duration_ms, session);
                 last_report = now;
                 last_phase = phase;
@@ -331,10 +341,12 @@ static int play(struct ui_details *u, int64_t start_ms) {
     if (st.duration_ms > 0 && st.position_ms > st.duration_ms - 30000) finished = 1;
     plex_log("player done: exit %d, position %lld / %lld%s", WIFEXITED(status) ? WEXITSTATUS(status) : -1,
              (long long)st.position_ms, (long long)st.duration_ms, finished ? ", finished" : "");
-    if (st.position_ms > 0 && !(finished && it->kind == PK_EPISODE))
-        plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
-    plex_stop(session);
-    unlink(SESSION_FILE);
+    if (!yt) {
+        if (st.position_ms > 0 && !(finished && it->kind == PK_EPISODE))
+            plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
+        plex_stop(session);
+        unlink(SESSION_FILE);
+    }
     screen_open();
     alt_down_at = mode_down_at = 0;   /* the player had the buttons: a release now has no press */
     alt_taps = 0;
@@ -352,7 +364,8 @@ static int details_screen(const struct plex_item *it) {
     memset(u, 0, sizeof(*u));
     ui_draw_playing(&display, it->title);
     osd_present(&display);
-    if (plex_details(it->rating_key, &u->info) != 0) return 0;
+    if (plex_is_youtube()) plex_yt_details(it, &u->info);
+    else if (plex_details(it->rating_key, &u->info) != 0) return 0;
     ui_details_setup(u);
     int played = 0, dirty = 1;
     for (;;) {
@@ -475,8 +488,50 @@ static int login_screen(void) {
     }
 }
 
+/* YouTube: the service asks Google for a code; youtube.com/activate on the phone */
+static int yt_login_screen(void) {
+    for (;;) {
+        char code[32] = "";
+        ui_draw_login(&display, "", NULL, "Asking YouTube for a code...");
+        osd_present(&display);
+        if (plex_yt_signin_start(code, sizeof(code)) != 0) {
+            if (!message_screen("No code from YouTube", "ALT tries again.")) return 0;
+            continue;
+        }
+        ui_draw_login(&display, code, NULL, "");
+        osd_present(&display);
+        int64_t expires = now_ms() + 25 * 60 * 1000, next_check = now_ms() + 3000;
+        for (;;) {
+            int ev = next_event(500);
+            if (ev == EV_HOME) { go_home = 0; continue; }
+            if (ev == EV_BACK || ev == EV_IDLE) return 0;
+            if (ev == EV_OK || now_ms() > expires) break;
+            if (now_ms() < next_check) continue;
+            next_check = now_ms() + 3000;
+            int state = plex_yt_signin_poll();
+            if (state < 0) break;
+            if (state == 1) return 1;
+        }
+    }
+}
+
 static void browser(void) {
     static struct ui_state s;
+    while (plex_is_youtube()) {
+        ui_draw_message(&display, "Connecting...", "");
+        osd_present(&display);
+        int signed_in = plex_init() == 0 ? plex_yt_signed_in() : -1;
+        if (signed_in < 0) {
+            if (!message_screen("YouTube service not reachable",
+                                "The glasses look for xreal-youtube on the Plex NAS, port 27200\n"
+                                "(or URL= lines in /usrdata/opt/var/youtube.conf).\nALT tries again."))
+                return;
+            continue;
+        }
+        if (!signed_in && !yt_login_screen()) return;
+        if ((s.tab_count = plex_tabs(s.tabs, UI_MAX_TABS)) > 0) goto connected;
+        if (!message_screen("YouTube: no tabs", "ALT tries again.")) return;
+    }
     for (;;) {
         int have = plex_init() == 0;
         if (!have && plex_has_token() && plex_discover() == 0) have = 1;   /* token without addresses */
@@ -497,6 +552,7 @@ static void browser(void) {
             return;
     }
 
+connected:
     /* start on Continue when it has something, otherwise on the first library */
     s.focus = FOCUS_GRID;
     if (ui_open_tab(&s, 0) != 0 || s.levels[0].list.count == 0) {
@@ -599,8 +655,13 @@ static void browser(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    if (argc > 1 && !strcmp(argv[1], "--youtube")) {
+        plex_set_youtube(1);
+        ui_set_youtube();
+        pid_file = "/tmp/xreal_youtube.pid";
+    }
     if (!single_instance()) {
         puts("xreal_plex: already running");
         return 0;
