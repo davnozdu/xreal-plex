@@ -41,8 +41,10 @@ enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK, EV_IDLE };
 
 static struct osd display;
 static int kfd = -1;
-static int alt_taps;
-static int64_t alt_deadline, last_key;
+static int alt_taps, quit_all;
+static int64_t alt_deadline, last_key, alt_down_at;
+#define HOLD_EXIT_MS 2000   /* ALT held this long closes the app from any page */
+#define TAP_MAX_MS 700
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -56,13 +58,23 @@ static int pending[16], pending_count;
 static void pump_keys(void) {
     struct input_event ev;
     while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-        if (ev.type != EV_KEY || ev.value != 1) continue;
-        last_key = now_ms();
+        if (ev.type != EV_KEY) continue;
         if (ev.code == KEY_CODE_ALT) {
-            alt_taps++;
-            alt_deadline = now_ms() + DOUBLE_TAP_MS;
+            /* a tap counts on release, so a long hold is never also a tap */
+            if (ev.value == 1) {
+                alt_down_at = now_ms();
+            } else if (ev.value == 0 && alt_down_at) {
+                if (now_ms() - alt_down_at < TAP_MAX_MS) {
+                    alt_taps++;
+                    alt_deadline = now_ms() + DOUBLE_TAP_MS;
+                }
+                alt_down_at = 0;
+            }
+            last_key = now_ms();
             continue;
         }
+        if (ev.value != 1) continue;
+        last_key = now_ms();
         int e = ev.code == KEY_CODE_UP ? EV_NEXT : ev.code == KEY_CODE_DOWN ? EV_PREV : ev.code == KEY_CODE_MODE ? EV_OK : EV_NONE;
         if (e != EV_NONE && pending_count < 16) pending[pending_count++] = e;
     }
@@ -79,6 +91,13 @@ static int next_event(int timeout_ms) {
     int64_t until = now_ms() + timeout_ms;
     for (;;) {
         pump_keys();
+        if (alt_down_at && now_ms() - alt_down_at >= HOLD_EXIT_MS) {
+            plex_log("ALT held: exit");
+            quit_all = 1;
+            alt_down_at = 0;
+            alt_taps = 0;
+        }
+        if (quit_all) return EV_IDLE;   /* every page treats it as "leave" */
         if (pending_count > 0) {
             int e = pending[0];
             memmove(pending, pending + 1, (size_t)--pending_count * sizeof(pending[0]));
@@ -94,6 +113,10 @@ static int next_event(int timeout_ms) {
         int wait = (int)(until - now);
         if (alt_taps) {
             int left = (int)(alt_deadline - now);
+            if (left < wait) wait = left;
+        }
+        if (alt_down_at) {
+            int left = (int)(alt_down_at + HOLD_EXIT_MS - now);
             if (left < wait) wait = left;
         }
         if (wait < 0) wait = 0;
@@ -224,6 +247,9 @@ static int play(struct ui_details *u, int64_t start_ms) {
         plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
     plex_stop(session);
     screen_open();
+    alt_down_at = 0;   /* the player had the buttons: a release now has no press */
+    alt_taps = 0;
+    pending_count = 0;
     return finished;
 }
 
@@ -263,6 +289,7 @@ static int details_screen(const struct plex_item *it) {
             for (;;) {
                 int finished = play(u, start);
                 played = 1;
+                if (quit_all) return played;
                 char next[16] = "";
                 if (finished && u->info.item.kind == PK_EPISODE && plex_option("AUTOPLAY") &&
                     plex_next_episode(&u->info.item, next, sizeof(next)) == 0) {
@@ -280,7 +307,7 @@ static int details_screen(const struct plex_item *it) {
                         int64_t until = now_ms() + 1000;
                         while (now_ms() < until) {
                             int e = next_event((int)(until - now_ms()));
-                            if (e == EV_BACK) { cancel = 1; break; }
+                            if (e == EV_BACK || e == EV_IDLE) { cancel = 1; break; }
                             if (e == EV_OK) { left = 1; break; }
                         }
                     }
@@ -436,6 +463,7 @@ static void browser(void) {
             struct plex_item it = lv->list.items[lv->cursor];
             if (it.kind == PK_MOVIE || it.kind == PK_EPISODE || it.kind == PK_OTHER) {
                 int r = details_screen(&it);
+                if (quit_all) return;
                 if (r == 2) {
                     /* the episode's season, cursor on this episode */
                     struct plex_item season = {0};

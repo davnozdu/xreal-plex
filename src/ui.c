@@ -289,9 +289,9 @@ void ui_draw_browser(struct osd *d, struct ui_state *s) {
         int total = lv->list.total > 0 ? lv->list.total : lv->list.count;
         snprintf(line, sizeof(line), "%d / %d", lv->cursor + 1, total);
         osd_text(d, d->width - 40 - (int)strlen(line) * 8, d->height - 56, line, 1, 16);
-        osd_text(d, 40, d->height - 30, "+/- move   ALT open   2x ALT back", 1, 80);
+        osd_text(d, 40, d->height - 30, "+/- move   ALT open   2x ALT back   hold ALT 2 s: exit", 1, 80);
     } else {
-        osd_text(d, 40, d->height - 40, "+/- switch tab   ALT enter   2x ALT close", 1, 80);
+        osd_text(d, 40, d->height - 40, "+/- switch tab   ALT enter   2x ALT close   hold ALT 2 s: exit", 1, 80);
     }
 }
 
@@ -473,7 +473,7 @@ void ui_draw_details(struct osd *d, struct ui_details *u) {
         bx += w + 24;
     }
     osd_box(d, 0, d->height - 62, d->width, 62, 22, 24, 30);
-    osd_text(d, 40, d->height - 40, "+/- choose   ALT select   2x ALT back", 1, 80);
+    osd_text(d, 40, d->height - 40, "+/- choose   ALT select   2x ALT back   hold ALT 2 s: exit", 1, 80);
 }
 
 void ui_draw_login(struct osd *d, const char *code, const char *qr_file, const char *status) {
@@ -508,7 +508,7 @@ void ui_draw_login(struct osd *d, const char *code, const char *qr_file, const c
         osd_text(d, 1300, 230 + qs + 24, "or scan with the phone", 2, 30);
     }
     osd_box(d, 0, d->height - 62, d->width, 62, 22, 24, 30);
-    osd_text(d, 40, d->height - 40, "ALT new code   2x ALT close", 1, 60);
+    osd_text(d, 40, d->height - 40, "ALT new code   2x ALT or hold ALT 2 s: close", 1, 60);
 }
 
 void ui_draw_message(struct osd *d, const char *title, const char *lines) {
@@ -530,7 +530,7 @@ void ui_draw_message(struct osd *d, const char *title, const char *lines) {
         p = nl ? nl + 1 : NULL;
     }
     osd_box(d, 0, d->height - 62, d->width, 62, 22, 24, 30);
-    osd_text(d, 40, d->height - 40, "ALT retry   2x ALT close", 1, 60);
+    osd_text(d, 40, d->height - 40, "ALT retry   2x ALT or hold ALT 2 s: close", 1, 60);
 }
 
 void ui_draw_playing(struct osd *d, const char *title) {
