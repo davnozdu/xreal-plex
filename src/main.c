@@ -468,10 +468,13 @@ static void browser(void) {
             if (ev == EV_BACK) return;
             if (ev == EV_NEXT || ev == EV_PREV) {
                 int tab = (s.tab + (ev == EV_NEXT ? 1 : s.tab_count - 1)) % s.tab_count;
+                /* ui_switch_tab keeps the page of s.tab, so s.tab must still be the old tab */
+                int old = s.tab;
                 s.message = "Loading...";
                 s.tab = tab;
                 ui_draw_browser(&display, &s);
                 osd_present(&display);
+                s.tab = old;
                 s.message = ui_switch_tab(&s, tab) == 0 ? NULL : "Cannot load this library";
             } else if (ev == EV_OK && lv->list.count > 0) {
                 s.focus = FOCUS_GRID;
