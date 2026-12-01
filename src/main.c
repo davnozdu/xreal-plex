@@ -37,12 +37,12 @@ struct player_status {
 };
 enum { PHASE_STARTING = 0, PHASE_PLAYING, PHASE_PAUSED, PHASE_ENDED, PHASE_STOPPED, PHASE_ERROR };
 
-enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK, EV_IDLE };
+enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK, EV_IDLE, EV_HOME };
 
 static struct osd display;
 static int kfd = -1;
-static int alt_taps, quit_all;
-static int64_t alt_deadline, last_key, alt_down_at;
+static int alt_taps, quit_all, go_home;
+static int64_t alt_deadline, last_key, alt_down_at, mode_down_at;
 #define HOLD_EXIT_MS 2000   /* ALT held this long closes the app from any page */
 #define TAP_MAX_MS 700
 
@@ -73,6 +73,17 @@ static void pump_keys(void) {
             last_key = now_ms();
             continue;
         }
+        if (ev.code == KEY_CODE_MODE) {
+            /* centre key (X): a tap is OK on release, a 2 s hold goes to the portal's start */
+            if (ev.value == 1) {
+                mode_down_at = now_ms();
+            } else if (ev.value == 0 && mode_down_at) {
+                if (now_ms() - mode_down_at < TAP_MAX_MS && pending_count < 16) pending[pending_count++] = EV_OK;
+                mode_down_at = 0;
+            }
+            last_key = now_ms();
+            continue;
+        }
         if (ev.value != 1) continue;
         last_key = now_ms();
         int e = ev.code == KEY_CODE_UP ? EV_NEXT : ev.code == KEY_CODE_DOWN ? EV_PREV : ev.code == KEY_CODE_MODE ? EV_OK : EV_NONE;
@@ -98,6 +109,12 @@ static int next_event(int timeout_ms) {
             alt_taps = 0;
         }
         if (quit_all) return EV_IDLE;   /* every page treats it as "leave" */
+        if (mode_down_at && now_ms() - mode_down_at >= HOLD_EXIT_MS) {
+            plex_log("X held: portal start");
+            mode_down_at = 0;
+            go_home = 1;
+        }
+        if (go_home) return EV_HOME;
         if (pending_count > 0) {
             int e = pending[0];
             memmove(pending, pending + 1, (size_t)--pending_count * sizeof(pending[0]));
@@ -117,6 +134,10 @@ static int next_event(int timeout_ms) {
         }
         if (alt_down_at) {
             int left = (int)(alt_down_at + HOLD_EXIT_MS - now);
+            if (left < wait) wait = left;
+        }
+        if (mode_down_at) {
+            int left = (int)(mode_down_at + HOLD_EXIT_MS - now);
             if (left < wait) wait = left;
         }
         if (wait < 0) wait = 0;
@@ -247,7 +268,7 @@ static int play(struct ui_details *u, int64_t start_ms) {
         plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
     plex_stop(session);
     screen_open();
-    alt_down_at = 0;   /* the player had the buttons: a release now has no press */
+    alt_down_at = mode_down_at = 0;   /* the player had the buttons: a release now has no press */
     alt_taps = 0;
     pending_count = 0;
     return finished;
@@ -279,6 +300,7 @@ static int details_screen(const struct plex_item *it) {
         int ev = next_event(1000);
         if (ev == EV_NONE) continue;
         if (ev == EV_BACK || ev == EV_IDLE) return played;
+        if (ev == EV_HOME) return played ? 1 : 0;
         if (ev == EV_NEXT) u->button = (u->button + 1) % u->buttons;
         else if (ev == EV_PREV) u->button = (u->button + u->buttons - 1) % u->buttons;
         else if (ev == EV_OK) {
@@ -307,7 +329,7 @@ static int details_screen(const struct plex_item *it) {
                         int64_t until = now_ms() + 1000;
                         while (now_ms() < until) {
                             int e = next_event((int)(until - now_ms()));
-                            if (e == EV_BACK || e == EV_IDLE) { cancel = 1; break; }
+                            if (e == EV_BACK || e == EV_IDLE || e == EV_HOME) { cancel = 1; break; }
                             if (e == EV_OK) { left = 1; break; }
                         }
                     }
@@ -345,7 +367,7 @@ static int message_screen(const char *title, const char *lines) {
         osd_present(&display);
         int ev = next_event(60000);
         if (ev == EV_OK) return 1;
-        if (ev == EV_BACK || ev == EV_IDLE) return 0;
+        if (ev == EV_BACK || ev == EV_IDLE || ev == EV_HOME) { go_home = 0; return 0; }
     }
 }
 
@@ -369,6 +391,7 @@ static int login_screen(void) {
         int64_t expires = now_ms() + 14 * 60 * 1000, next_check = now_ms() + 2000;
         for (;;) {
             int ev = next_event(500);
+            if (ev == EV_HOME) { go_home = 0; continue; }
             if (ev == EV_BACK || ev == EV_IDLE) return 0;
             if (ev == EV_OK || now_ms() > expires) break;   /* new code */
             if (now_ms() < next_check) continue;
@@ -433,6 +456,16 @@ static void browser(void) {
         if (ev == EV_NONE) continue;
         if (ev == EV_IDLE) return;
         dirty = 1;
+        if (ev == EV_HOME) {
+            /* the portal's start: first tab (Continue), first card */
+            go_home = 0;
+            s.depth = 0;
+            s.message = NULL;
+            if (s.tab != 0) ui_switch_tab(&s, 0);
+            s.levels[0].cursor = 0;
+            s.focus = s.levels[0].list.count > 0 ? FOCUS_GRID : FOCUS_TABS;
+            continue;
+        }
         struct ui_level *lv = ui_top(&s);
 
         if (s.focus == FOCUS_TABS) {
