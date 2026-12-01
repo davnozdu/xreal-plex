@@ -48,3 +48,10 @@ GitHub Actions (`.github/workflows/build.yml`) собирает `xreal_plex` д�
 (см. комментарий в файле).
 
 Шрифт: GNU Unifont 8x16 (GPLv2+ с исключением для шрифтов), `tools/gen_font.py`.
+
+## YouTube
+
+Тот же клиент с ключом `--youtube` (пункт лаунчера `device/youtube.conf` → `/usrdata/opt/packages/youtube/app.conf`)
+работает с сервисом [xreal-youtube](https://github.com/davnozdu/xreal-youtube). Адрес сервиса — в
+`/usrdata/opt/var/youtube.conf` (пример: `device/youtube-service.conf`), строки `URL=http://…:27200`.
+Только домашняя сеть.
