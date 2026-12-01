@@ -757,6 +757,12 @@ static uint32_t fnv(const char *s, uint32_t h) {
     return h;
 }
 
+void plex_image_path(const char *thumb, int w, int h, char *out, size_t out_size) {
+    char key[160];
+    snprintf(key, sizeof(key), "%s@%dx%d", thumb, w, h);
+    snprintf(out, out_size, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
+}
+
 int plex_image(const char *thumb, int w, int h, char *out, size_t out_size) {
     if (!thumb || !thumb[0]) return -1;
     char key[160];

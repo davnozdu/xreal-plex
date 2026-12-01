@@ -235,6 +235,7 @@ static int play(struct ui_details *u, int64_t start_ms) {
     char session[33], url[3072];
     plex_new_session(session);
     stop_other_players();
+    ui_posters_stop();
     /* a session left over (killed player, crash) is closed on the server first */
     char last[40] = "";
     FILE *lf = fopen(SESSION_FILE, "r");
@@ -508,15 +509,17 @@ static void browser(void) {
         if (dirty) {
             ui_draw_browser(&display, &s);
             osd_present(&display);
-            /* posters arrive one by one; a key press interrupts */
-            while (!key_waiting() && ui_load_posters(&s, key_waiting)) {
+            dirty = 0;
+        }
+        /* posters arrive in the background; decode and show what is there */
+        int ev = next_event(150);
+        if (ev == EV_NONE) {
+            if (ui_load_posters(&s, NULL)) {
                 ui_draw_browser(&display, &s);
                 osd_present(&display);
             }
-            dirty = 0;
+            continue;
         }
-        int ev = next_event(1000);
-        if (ev == EV_NONE) continue;
         if (ev == EV_IDLE) return;
         dirty = 1;
         if (ev == EV_HOME) {
@@ -615,6 +618,7 @@ int main(void) {
     plex_log("start");
     browser();
     plex_log("exit");
+    ui_posters_stop();
     unlink(PID_FILE);
     screen_close();
     close(kfd);

@@ -65,6 +65,7 @@ int plex_next_episode(const struct plex_item *episode, char *rating_key, size_t 
 int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[200]);
 int plex_option(const char *name);   /* SKIP_INTRO, AUTOPLAY from the conf (default 1) */
 /* poster as JPEG in the cache, path written to out; 0 = ok */
+void plex_image_path(const char *thumb, int w, int h, char *out, size_t out_size);
 int plex_image(const char *thumb, int w, int h, char *out, size_t out_size);
 /* HLS address for the player: H.264 <= 1080p, AAC stereo, BITRATE from the conf */
 int plex_prepare_stream(const char *rating_key, const char *session);

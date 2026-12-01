@@ -62,5 +62,6 @@ void ui_draw_login(struct osd *d, const char *code, const char *qr_file, const c
 void ui_draw_message(struct osd *d, const char *title, const char *lines);
 void ui_draw_playing(struct osd *d, const char *title);
 void ui_reset_cache(void);
+void ui_posters_stop(void);
 
 #endif

@@ -4,6 +4,8 @@
 #include "ui.h"
 
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -346,50 +348,80 @@ static int adopt_poster(const char *thumb, const char *file, int w, int h) {
     return 1;
 }
 
-/* the page's posters in one parallel batch, then the next page into the disk cache */
+/* Posters come from a child process: it fetches the page (then the next one) into the
+ * disk cache while the buttons stay live; the UI decodes whatever has arrived. */
+static pid_t fetch_pid;
+static char fetch_tag[200];
+
+static void fetch_reap(void) {
+    if (fetch_pid > 0 && waitpid(fetch_pid, NULL, WNOHANG) == fetch_pid) fetch_pid = 0;
+}
+
+void ui_posters_stop(void) {
+    if (fetch_pid > 0) {
+        kill(fetch_pid, SIGKILL);
+        waitpid(fetch_pid, NULL, 0);
+        fetch_pid = 0;
+    }
+    fetch_tag[0] = '\0';
+}
+
+static void fetch_start(struct ui_level *lv, int page) {
+    char tag[200];
+    snprintf(tag, sizeof(tag), "%s#%d", lv->list.path, page);
+    fetch_reap();
+    if (!strcmp(tag, fetch_tag) && fetch_pid > 0) return;      /* already on it */
+    if (!strcmp(tag, fetch_tag)) return;                         /* done for this page */
+    ui_posters_stop();
+    snprintf(fetch_tag, sizeof(fetch_tag), "%s", tag);
+    const char *thumbs[UI_PER_PAGE * 2];
+    int n = 0;
+    for (int p = page; p <= page + 1; p++)
+        for (int i = 0; i < UI_PER_PAGE; i++) {
+            int idx = p * UI_PER_PAGE + i;
+            if (idx < lv->list.count && lv->list.items[idx].thumb[0]) thumbs[n++] = lv->list.items[idx].thumb;
+        }
+    if (!n) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char files[UI_PER_PAGE][200];
+        int first = n < UI_PER_PAGE ? n : UI_PER_PAGE;
+        plex_images(thumbs, first, UI_POSTER_W, UI_POSTER_H, files);          /* this page */
+        if (n > first) plex_images(thumbs + first, n - first, UI_POSTER_W, UI_POSTER_H, files);   /* next */
+        _exit(0);
+    }
+    if (pid > 0) fetch_pid = pid;
+}
+
 int ui_load_posters(struct ui_state *s, int (*stop)(void)) {
+    (void)stop;
     struct ui_level *lv = ui_top(s);
     if (s->message || lv->list.count == 0) return 0;
-    int page = lv->cursor / UI_PER_PAGE, got = 0, n = 0;
-    const char *thumbs[UI_PER_PAGE];
+    int page = lv->cursor / UI_PER_PAGE, got = 0, missing = 0, boosted = 0;
+    fetch_reap();
     for (int i = 0; i < UI_PER_PAGE; i++) {
         int idx = page * UI_PER_PAGE + i;
         if (idx >= lv->list.count) break;
         const char *t = lv->list.items[idx].thumb;
-        if (t[0] && !find_poster(t, UI_POSTER_W, UI_POSTER_H)) thumbs[n++] = t;
+        if (!t[0] || find_poster(t, UI_POSTER_W, UI_POSTER_H)) continue;
+        char file[200];
+        plex_image_path(t, UI_POSTER_W, UI_POSTER_H, file, sizeof(file));
+        if (access(file, R_OK) == 0) {
+            if (!boosted) { cpu_boost(1); boosted = 1; }
+            got |= adopt_poster(t, file, UI_POSTER_W, UI_POSTER_H);
+        } else if (fetch_pid <= 0 && fetch_tag[0] && !strncmp(fetch_tag, lv->list.path, strlen(lv->list.path))) {
+            /* the fetcher finished and this one did not come: placeholder for good */
+            char tag[200];
+            snprintf(tag, sizeof(tag), "%s#%d", lv->list.path, page);
+            if (!strcmp(tag, fetch_tag)) adopt_poster(t, "", UI_POSTER_W, UI_POSTER_H);
+            else missing++;
+        } else {
+            missing++;
+        }
     }
-    if (n > 0) {
-        if (stop && stop()) return 0;
-        char files[UI_PER_PAGE][200];
-        cpu_boost(1);
-        struct timespec t0, t1, t2;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        plex_images(thumbs, n, UI_POSTER_W, UI_POSTER_H, files);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        for (int i = 0; i < n; i++) got |= adopt_poster(thumbs[i], files[i], UI_POSTER_W, UI_POSTER_H);
-        clock_gettime(CLOCK_MONOTONIC, &t2);
-        cpu_boost(0);
-        plex_log("posters: %d fetched in %ld ms, decoded in %ld ms", n,
-                 (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
-                 (long)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_nsec - t1.tv_nsec) / 1000000));
-        return got;
-    }
-    /* idle: warm the disk cache for the next page */
-    static char warmed[160];
-    char tag[160];
-    snprintf(tag, sizeof(tag), "%s#%d", lv->list.path, page + 1);
-    if (!strcmp(tag, warmed) || (stop && stop())) return 0;
-    snprintf(warmed, sizeof(warmed), "%s", tag);
-    for (int i = 0; i < UI_PER_PAGE; i++) {
-        int idx = (page + 1) * UI_PER_PAGE + i;
-        if (idx >= lv->list.count) break;
-        if (lv->list.items[idx].thumb[0]) thumbs[n++] = lv->list.items[idx].thumb;
-    }
-    if (n > 0) {
-        char files[UI_PER_PAGE][200];
-        plex_images(thumbs, n, UI_POSTER_W, UI_POSTER_H, files);
-    }
-    return 0;
+    if (boosted) cpu_boost(0);
+    if (missing) fetch_start(lv, page);
+    return got;
 }
 
 #define PAGE_LOAD 60
