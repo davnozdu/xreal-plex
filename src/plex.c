@@ -4,9 +4,13 @@
 
 #include "plex.h"
 
+#include "bearssl.h"
+#include "trust_anchors.h"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -24,6 +28,9 @@
 
 #define MAX_URLS 8
 #define MAX_BODY (6 * 1024 * 1024)
+#ifndef BUILD_EPOCH
+#define BUILD_EPOCH 1796140800LL   /* 2026-12-01: certificate checks never use an older date */
+#endif
 
 static char token[64];
 static char client_id[48] = "xreal-glasses";
@@ -32,6 +39,10 @@ static int url_count;
 static int current = -1;
 static int bitrate = 8000;
 static char resolution[16] = "1920x1080";
+
+static int64_t now_ms(void);
+static void copy(char *dst, size_t size, const char *src);
+void plex_new_session(char out[33]);
 
 void plex_log(const char *fmt, ...) {
     FILE *f = fopen(PLEX_LOG, "a");
@@ -88,6 +99,35 @@ int plex_init(void) {
 
 const char *plex_server(void) { return current >= 0 ? urls[current] : ""; }
 
+static void ensure_client_id(void) {
+    if (strncmp(client_id, "xreal-glasses-", 14)) {
+        char id[33];
+        plex_new_session(id);
+        snprintf(client_id, sizeof(client_id), "xreal-glasses-%.16s", id);
+    }
+}
+
+static int save_conf(void) {
+    char tmp[200];
+    snprintf(tmp, sizeof(tmp), "%s.new", PLEX_CONF);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    fprintf(f, "# written by xreal_plex (sign-in on the glasses)\nTOKEN=%s\nCLIENT=%s\nBITRATE=%d\nRESOLUTION=%s\n",
+            token, client_id, bitrate, resolution);
+    for (int i = 0; i < url_count; i++) fprintf(f, "URL=%s\n", urls[i]);
+    int ok = fclose(f) == 0;
+    return ok && rename(tmp, PLEX_CONF) == 0 ? 0 : -1;
+}
+
+int plex_has_token(void) { return token[0] != 0; }
+
+void plex_sign_out(void) {
+    token[0] = '\0';
+    url_count = 0;
+    current = -1;
+    save_conf();
+}
+
 /* -------------------------------------------------------------------- http */
 
 struct http_reply {
@@ -96,28 +136,46 @@ struct http_reply {
     int len;
 };
 
-static int parse_base(const char *base, struct sockaddr_in *addr, char *host, size_t host_size) {
-    if (strncmp(base, "http://", 7)) return -1;
-    const char *h = base + 7;
-    const char *colon = strchr(h, ':');
-    const char *slash = strchr(h, '/');
-    size_t hl = colon ? (size_t)(colon - h) : slash ? (size_t)(slash - h) : strlen(h);
-    if (hl == 0 || hl >= host_size) return -1;
-    memcpy(host, h, hl);
-    host[hl] = '\0';
-    int port = colon ? atoi(colon + 1) : 80;
-    memset(addr, 0, sizeof(*addr));
-    addr->sin_family = AF_INET;
-    addr->sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr->sin_addr) != 1) return -1;   /* addresses only, no DNS */
+struct target {
+    char host[96];
+    int port, tls;
+};
+
+static int parse_base(const char *base, struct target *t) {
+    memset(t, 0, sizeof(*t));
+    const char *h;
+    if (!strncmp(base, "http://", 7)) { h = base + 7; t->port = 80; }
+    else if (!strncmp(base, "https://", 8)) { h = base + 8; t->port = 443; t->tls = 1; }
+    else return -1;
+    size_t hl = strcspn(h, ":/");
+    if (hl == 0 || hl >= sizeof(t->host)) return -1;
+    memcpy(t->host, h, hl);
+    t->host[hl] = '\0';
+    if (h[hl] == ':') t->port = atoi(h + hl + 1);
     return 0;
 }
 
-static int connect_to(const struct sockaddr_in *addr, int timeout_ms) {
+static int connect_to(const struct target *t, int timeout_ms) {
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)t->port);
+    if (inet_pton(AF_INET, t->host, &addr.sin_addr) != 1) {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(t->host, NULL, &hints, &res) != 0 || !res) {
+            plex_log("dns: cannot resolve %s", t->host);
+            return -1;
+        }
+        addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+        freeaddrinfo(res);
+    }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    if (connect(fd, (const struct sockaddr *)addr, sizeof(*addr)) != 0 && errno != EINPROGRESS) {
+    if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0 && errno != EINPROGRESS) {
         close(fd);
         return -1;
     }
@@ -135,16 +193,58 @@ static int connect_to(const struct sockaddr_in *addr, int timeout_ms) {
     return fd;
 }
 
-static int send_all(int fd, const char *data, size_t len, int64_t deadline) {
-    while (len) {
-        ssize_t n = send(fd, data, len, MSG_NOSIGNAL);
-        if (n > 0) { data += n; len -= (size_t)n; continue; }
+/* one connection: plain fd or TLS on top of it */
+struct conn {
+    int fd;
+    int64_t deadline;
+    int tls;
+    br_ssl_client_context sc;
+    br_x509_minimal_context xc;
+    br_sslio_context io;
+    unsigned char buf[BR_SSL_BUFSIZE_BIDI];
+};
+
+static int wait_fd(int fd, short events, int64_t deadline) {
+    struct pollfd p = {.fd = fd, .events = events};
+    int left = (int)(deadline - now_ms());
+    return left > 0 && poll(&p, 1, left) > 0;
+}
+
+static int raw_read(void *ctx, unsigned char *buf, size_t len) {
+    struct conn *c = ctx;
+    for (;;) {
+        ssize_t n = read(c->fd, buf, len);
+        if (n > 0) return (int)n;
+        if (n == 0) return -1;
+        if (errno != EAGAIN && errno != EINTR) return -1;
+        if (!wait_fd(c->fd, POLLIN, c->deadline)) return -1;
+    }
+}
+
+static int raw_write(void *ctx, const unsigned char *buf, size_t len) {
+    struct conn *c = ctx;
+    for (;;) {
+        ssize_t n = send(c->fd, buf, len, MSG_NOSIGNAL);
+        if (n > 0) return (int)n;
         if (n < 0 && errno != EAGAIN && errno != EINTR) return -1;
-        struct pollfd p = {.fd = fd, .events = POLLOUT};
-        int left = (int)(deadline - now_ms());
-        if (left <= 0 || poll(&p, 1, left) <= 0) return -1;
+        if (!wait_fd(c->fd, POLLOUT, c->deadline)) return -1;
+    }
+}
+
+static int conn_write(struct conn *c, const char *data, size_t len) {
+    if (c->tls) return br_sslio_write_all(&c->io, data, len) == 0 && br_sslio_flush(&c->io) == 0 ? 0 : -1;
+    while (len) {
+        int n = raw_write(c, (const unsigned char *)data, len);
+        if (n < 0) return -1;
+        data += n;
+        len -= (size_t)n;
     }
     return 0;
+}
+
+static int conn_read(struct conn *c, char *buf, size_t len) {
+    if (c->tls) return br_sslio_read(&c->io, buf, len);   /* -1 also at close_notify / EOF */
+    return raw_read(c, (unsigned char *)buf, len);
 }
 
 /* de-chunks in place, returns the new length */
@@ -164,31 +264,56 @@ static int dechunk(char *body, int len) {
     return (int)(out - body);
 }
 
-static int http_get(const char *base, const char *path, struct http_reply *r, int timeout_ms, int max_body) {
+static int64_t days_seconds(int64_t unix_time, uint32_t *seconds) {
+    *seconds = (uint32_t)(unix_time % 86400);
+    return unix_time / 86400 + 719528;   /* days since 1 Jan 0 AD, as BearSSL counts */
+}
+
+static int http_do(const char *method, const char *base, const char *path, const char *accept,
+                   struct http_reply *r, int timeout_ms, int max_body) {
     memset(r, 0, sizeof(*r));
-    struct sockaddr_in addr;
-    char host[64];
-    if (parse_base(base, &addr, host, sizeof(host)) != 0) return -1;
-    int64_t deadline = now_ms() + timeout_ms;
-    int fd = connect_to(&addr, timeout_ms < 2500 ? timeout_ms : 2500);
-    if (fd < 0) return -1;
+    struct target t;
+    if (parse_base(base, &t) != 0) return -1;
+    struct conn *c = calloc(1, sizeof(*c));
+    if (!c) return -1;
+    c->deadline = now_ms() + timeout_ms;
+    c->tls = t.tls;
+    c->fd = connect_to(&t, timeout_ms < 2500 ? timeout_ms : 2500);
+    if (c->fd < 0) {
+        plex_log("connect %s:%d failed", t.host, t.port);
+        free(c);
+        return -1;
+    }
+    if (c->tls) {
+        br_ssl_client_init_full(&c->sc, &c->xc, TAs, TAs_NUM);
+        int64_t now = (int64_t)time(NULL);
+        if (now < BUILD_EPOCH) now = BUILD_EPOCH;   /* the glasses' clock may be unset */
+        uint32_t secs;
+        uint32_t days = (uint32_t)days_seconds(now, &secs);
+        br_x509_minimal_set_time(&c->xc, days, secs);
+        br_ssl_engine_set_buffer(&c->sc.eng, c->buf, sizeof(c->buf), 1);
+        br_ssl_client_reset(&c->sc, t.host, 0);
+        br_sslio_init(&c->io, &c->sc.eng, raw_read, c, raw_write, c);
+    }
 
     char req[1536];
     int n = snprintf(req, sizeof(req),
-                     "GET %s HTTP/1.0\r\nHost: %s:%d\r\nAccept: application/xml\r\n"
+                     "%s %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
                      "X-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nX-Plex-Product: XREAL Glasses\r\n"
-                     "X-Plex-Version: 0.1\r\nX-Plex-Platform: Generic\r\nX-Plex-Device: XREAL One Pro\r\n"
-                     "X-Plex-Device-Name: XREAL One Pro\r\nAccept-Language: ru\r\nConnection: close\r\n\r\n",
-                     path, host, ntohs(addr.sin_port), token, client_id);
-    if (n <= 0 || n >= (int)sizeof(req) || send_all(fd, req, (size_t)n, deadline) != 0) {
-        close(fd);
+                     "X-Plex-Version: 0.2\r\nX-Plex-Platform: Generic\r\nX-Plex-Device: XREAL One Pro\r\n"
+                     "X-Plex-Device-Name: XREAL One Pro\r\nAccept-Language: ru\r\nContent-Length: 0\r\n"
+                     "Connection: close\r\n\r\n",
+                     method, path, t.host, accept ? accept : "application/xml", token, client_id);
+    if (n <= 0 || n >= (int)sizeof(req) || conn_write(c, req, (size_t)n) != 0) {
+        if (c->tls) plex_log("tls: %s handshake/send failed, error %d", t.host, br_ssl_engine_last_error(&c->sc.eng));
+        close(c->fd);
+        free(c);
         return -1;
     }
 
     size_t cap = 64 * 1024, used = 0;
     char *buf = malloc(cap);
-    if (!buf) { close(fd); return -1; }
-    for (;;) {
+    while (buf) {
         if (used + 4096 + 1 > cap) {
             if (cap >= (size_t)max_body + 65536) break;
             char *next = realloc(buf, cap * 2);
@@ -196,18 +321,19 @@ static int http_get(const char *base, const char *path, struct http_reply *r, in
             buf = next;
             cap *= 2;
         }
-        ssize_t got = read(fd, buf + used, cap - used - 1);
-        if (got > 0) { used += (size_t)got; continue; }
-        if (got == 0) break;
-        if (errno != EAGAIN && errno != EINTR) break;
-        struct pollfd p = {.fd = fd, .events = POLLIN};
-        int left = (int)(deadline - now_ms());
-        if (left <= 0 || poll(&p, 1, left) <= 0) { used = 0; break; }
+        int got = conn_read(c, buf + used, cap - used - 1);
+        if (got <= 0) break;
+        used += (size_t)got;
     }
-    close(fd);
+    if (c->tls && br_ssl_engine_last_error(&c->sc.eng) != BR_ERR_OK && !used)
+        plex_log("tls: %s error %d", t.host, br_ssl_engine_last_error(&c->sc.eng));
+    close(c->fd);
+    free(c);
+    if (!buf) return -1;
     buf[used] = '\0';
     char *head_end = used ? strstr(buf, "\r\n\r\n") : NULL;
     if (!head_end || strncmp(buf, "HTTP/1.", 7)) {
+        plex_log("http %s%s: bad reply (%d bytes)", base, path, (int)used);
         free(buf);
         return -1;
     }
@@ -224,12 +350,16 @@ static int http_get(const char *base, const char *path, struct http_reply *r, in
     return 0;
 }
 
+static int http_get(const char *base, const char *path, struct http_reply *r, int timeout_ms, int max_body) {
+    return http_do("GET", base, path, NULL, r, timeout_ms, max_body);
+}
+
 int plex_connect(void) {
     if (current >= 0) return 0;
     for (int i = 0; i < url_count; i++) {
         struct http_reply r;
         int64_t t0 = now_ms();
-        if (http_get(urls[i], "/identity", &r, 2000, 65536) == 0) {
+        if (http_get(urls[i], "/identity", &r, 1500, 65536) == 0) {
             int status = r.status;
             free(r.body);
             plex_log("server %s: HTTP %d in %d ms", urls[i], status, (int)(now_ms() - t0));
@@ -690,4 +820,130 @@ void plex_stop(const char *session) {
     snprintf(path, sizeof(path), "/video/:/transcode/universal/stop?session=%s", session);
     struct http_reply r;
     if (current >= 0 && http_get(urls[current], path, &r, 1500, 65536) == 0) free(r.body);
+}
+
+/* ------------------------------------------------------------------- sign-in */
+
+/* a 4-character code for plex.tv/link */
+int plex_pin_create(char *code, size_t code_size, long *id) {
+    ensure_client_id();
+    token[0] = '\0';
+    struct http_reply r;
+    if (http_do("POST", "https://plex.tv", "/api/v2/pins?strong=false", NULL, &r, 12000, 65536) != 0) return -1;
+    int ok = -1;
+    struct tag t;
+    for (const char *p = r.body; r.status < 300 && (p = next_tag(p, &t));) {
+        if (t.closing || strcmp(t.name, "pin")) continue;
+        attr(&t, "code", code, code_size);
+        *id = attr_long(&t, "id");
+        ok = code[0] && *id > 0 ? 0 : -1;
+        break;
+    }
+    plex_log("pin: HTTP %d code %s", r.status, ok == 0 ? code : "-");
+    free(r.body);
+    return ok;
+}
+
+/* plex.tv's picture of a QR code for the same link */
+int plex_pin_qr(const char *code, char *out, size_t out_size) {
+    char path[64];
+    snprintf(path, sizeof(path), "/api/v2/pins/qr/%s", code);
+    struct http_reply r;
+    if (http_do("GET", "https://plex.tv", path, "image/png", &r, 8000, 1 << 20) != 0) return -1;
+    int ok = -1;
+    if (r.status == 200 && r.len > 8) {
+        mkdir(PLEX_CACHE, 0755);
+        snprintf(out, out_size, "%s/qr.png", PLEX_CACHE);
+        FILE *f = fopen(out, "wb");
+        if (f) {
+            ok = fwrite(r.body, 1, (size_t)r.len, f) == (size_t)r.len ? 0 : -1;
+            fclose(f);
+        }
+    }
+    free(r.body);
+    return ok;
+}
+
+/* 1 = signed in, 0 = not yet, -1 = error / expired */
+int plex_pin_check(long id) {
+    char path[64], value[64] = "";
+    snprintf(path, sizeof(path), "/api/v2/pins/%ld", id);
+    struct http_reply r;
+    if (http_do("GET", "https://plex.tv", path, NULL, &r, 8000, 65536) != 0) return 0;   /* network hiccup: keep waiting */
+    int result = r.status == 404 ? -1 : 0;
+    struct tag t;
+    for (const char *p = r.body; r.status == 200 && (p = next_tag(p, &t));) {
+        if (t.closing || strcmp(t.name, "pin")) continue;
+        attr(&t, "authToken", value, sizeof(value));
+        break;
+    }
+    free(r.body);
+    if (value[0]) {
+        copy(token, sizeof(token), value);
+        plex_log("pin: signed in");
+        result = 1;
+    }
+    return result;
+}
+
+static int private_addr(const char *a, int docker) {
+    if (!strncmp(a, "192.168.", 8) || !strncmp(a, "10.", 3)) return !docker;
+    if (!strncmp(a, "172.", 4)) {
+        int second = atoi(a + 4);
+        if (second >= 16 && second <= 31) return docker;
+    }
+    return 0;
+}
+
+/* the owned server's plain-HTTP addresses from plex.tv: home LAN first, then the public
+ * address, container-internal 172.16/12 ones last; saved to the conf */
+int plex_discover(void) {
+    if (!token[0]) return -1;
+    struct http_reply r;
+    if (http_do("GET", "https://clients.plex.tv", "/api/v2/resources?includeHttps=0&includeRelay=0", NULL, &r,
+                12000, 1 << 20) != 0 || r.status != 200) {
+        if (r.body) free(r.body);
+        return -1;
+    }
+    char found[MAX_URLS * 3][64];
+    int kind[MAX_URLS * 3], n = 0, in_server = 0, have_server = 0;
+    char server_token[64] = "", name[64] = "";
+    struct tag t;
+    for (const char *p = r.body; (p = next_tag(p, &t));) {
+        if (!strcmp(t.name, "resource")) {
+            if (t.closing) { if (in_server) have_server = 1; in_server = 0; continue; }
+            if (have_server) break;
+            char provides[64], owned[4];
+            attr(&t, "provides", provides, sizeof(provides));
+            attr(&t, "owned", owned, sizeof(owned));
+            in_server = strstr(provides, "server") && owned[0] == '1';
+            if (in_server) {
+                attr(&t, "accessToken", server_token, sizeof(server_token));
+                attr(&t, "name", name, sizeof(name));
+            }
+        } else if (in_server && !t.closing && !strcmp(t.name, "connection") && n < MAX_URLS * 3) {
+            char proto[8], address[48], relay[4], local[4];
+            attr(&t, "protocol", proto, sizeof(proto));
+            attr(&t, "address", address, sizeof(address));
+            attr(&t, "relay", relay, sizeof(relay));
+            attr(&t, "local", local, sizeof(local));
+            if (strcmp(proto, "http") || relay[0] == '1' || !address[0] || strchr(address, ':')) continue;
+            snprintf(found[n], sizeof(found[n]), "http://%s:%ld", address, attr_long(&t, "port"));
+            kind[n] = private_addr(address, 0) ? 0 : private_addr(address, 1) ? 2 : 1;
+            n++;
+        }
+    }
+    free(r.body);
+    if (!n) {
+        plex_log("discover: no owned server with an http address");
+        return -1;
+    }
+    url_count = 0;
+    for (int k = 0; k < 3; k++)
+        for (int i = 0; i < n && url_count < MAX_URLS; i++)
+            if (kind[i] == k) copy(urls[url_count++], sizeof(urls[0]), found[i]);
+    if (server_token[0]) copy(token, sizeof(token), server_token);
+    current = -1;
+    plex_log("discover: server %s, %d addresses, first %s", name, url_count, urls[0]);
+    return save_conf();
 }

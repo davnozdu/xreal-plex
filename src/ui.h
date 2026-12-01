@@ -53,6 +53,8 @@ int ui_open_tab(struct ui_state *s, int tab);
 /* loads the next page when the cursor gets near the end of what is loaded */
 void ui_ensure_loaded(struct ui_state *s);
 
+/* sign-in page: the code for plex.tv/link (and plex.tv's QR picture when it loaded) */
+void ui_draw_login(struct osd *d, const char *code, const char *qr_file, const char *status);
 void ui_draw_message(struct osd *d, const char *title, const char *lines);
 void ui_draw_playing(struct osd *d, const char *title);
 void ui_reset_cache(void);

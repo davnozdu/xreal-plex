@@ -38,6 +38,24 @@ int main(int argc, char **argv) {
     osd_init_headless(&d, buf, 1920, 1080, 0);
     char path[512];
 
+    if (argc > 2 && !strcmp(argv[2], "login")) {
+        plex_init();
+        char code[16] = "", qr[200] = "";
+        long id = 0;
+        printf("pin %d code %s id %ld\n", plex_pin_create(code, sizeof(code), &id), code, id);
+        printf("qr %d\n", plex_pin_qr(code, qr, sizeof(qr)));
+        ui_draw_login(&d, code, qr[0] ? qr : NULL, "");
+        snprintf(path, sizeof(path), "%s/login.bmp", out);
+        write_bmp(path, buf, 1920, 1080);
+        printf("check %d\n", plex_pin_check(id));
+        return 0;
+    }
+    if (argc > 2 && !strcmp(argv[2], "discover")) {
+        plex_init();
+        printf("discover %d\n", plex_discover());
+        return 0;
+    }
+
     if (plex_init() != 0 || plex_connect() != 0) {
         ui_draw_message(&d, "Not signed in", "On the phone: XREAL Stream -> Plex -> Sign in\nKeep the glasses on the phone's USB");
         snprintf(path, sizeof(path), "%s/nosign.bmp", out);

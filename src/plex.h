@@ -66,4 +66,12 @@ void plex_stop(const char *session);
 void plex_new_session(char out[33]);
 void plex_log(const char *fmt, ...);
 
+/* sign-in on the glasses: code for plex.tv/link, then poll; plex_discover saves the conf */
+int plex_pin_create(char *code, size_t code_size, long *id);
+int plex_pin_qr(const char *code, char *out, size_t out_size);
+int plex_pin_check(long id);
+int plex_discover(void);
+void plex_sign_out(void);
+int plex_has_token(void);
+
 #endif

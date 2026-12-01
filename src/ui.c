@@ -414,6 +414,41 @@ void ui_draw_details(struct osd *d, struct ui_details *u) {
     osd_text(d, 40, d->height - 40, "+/- choose   ALT select   2x ALT back", 1, 80);
 }
 
+void ui_draw_login(struct osd *d, const char *code, const char *qr_file, const char *status) {
+    static char qr_loaded[200];
+    static uint16_t *qr;
+    const int qs = 420;
+    if (qr_file && strcmp(qr_file, qr_loaded)) {
+        free(qr);
+        qr = decode(qr_file, qs, qs);
+        snprintf(qr_loaded, sizeof(qr_loaded), "%s", qr_file);
+    } else if (!qr_file && qr) {
+        free(qr);
+        qr = NULL;
+        qr_loaded[0] = '\0';
+    }
+    osd_box(d, 0, 0, d->width, d->height, 10, 10, 14);
+    osd_box(d, 0, 0, d->width, 84, 22, 24, 30);
+    osd_text(d, 40, 18, "PLEX", 3, 4);
+    osd_text(d, 160, 170, "Sign in to Plex", 3, 40);
+    osd_text(d, 160, 260, "1. On your phone or computer open", 2, 60);
+    osd_box(d, 160, 310, 520, 76, 235, 160, 0);
+    osd_text(d, 184, 322, "plex.tv/link", 3, 20);
+    osd_text(d, 160, 420, "2. Sign in and enter this code:", 2, 60);
+    osd_box(d, 160, 476, 640, 200, 30, 32, 40);
+    if (code && code[0]) osd_text(d, 200, 512, code, 8, 8);
+    else osd_text(d, 200, 560, "...", 4, 8);
+    osd_text(d, 160, 710, "The glasses continue on their own once the code is accepted.", 2, 80);
+    if (status && status[0]) osd_text(d, 160, 760, status, 2, 90);
+    if (qr) {
+        osd_box(d, 1300 - 10, 230 - 10, qs + 20, qs + 20, 255, 255, 255);
+        osd_blit_565(d, 1300, 230, qs, qs, qr, qs, qs);
+        osd_text(d, 1300, 230 + qs + 24, "or scan with the phone", 2, 30);
+    }
+    osd_box(d, 0, d->height - 62, d->width, 62, 22, 24, 30);
+    osd_text(d, 40, d->height - 40, "ALT new code   2x ALT close", 1, 60);
+}
+
 void ui_draw_message(struct osd *d, const char *title, const char *lines) {
     osd_box(d, 0, 0, d->width, d->height, 10, 10, 14);
     osd_box(d, 0, 0, d->width, 84, 22, 24, 30);

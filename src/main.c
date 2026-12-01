@@ -239,28 +239,65 @@ static int message_screen(const char *title, const char *lines) {
     }
 }
 
+/* code for plex.tv/link on the screen until it is accepted; 1 = signed in */
+static int login_screen(void) {
+    for (;;) {
+        char code[16] = "", qr[200] = "";
+        long id = 0;
+        ui_draw_login(&display, "", NULL, "Asking plex.tv for a code...");
+        osd_present(&display);
+        if (plex_pin_create(code, sizeof(code), &id) != 0) {
+            if (!message_screen("No connection to plex.tv",
+                                "The glasses need internet through the phone (USB).\n"
+                                "ALT tries again."))
+                return 0;
+            continue;
+        }
+        int have_qr = plex_pin_qr(code, qr, sizeof(qr)) == 0;
+        ui_draw_login(&display, code, have_qr ? qr : NULL, "");
+        osd_present(&display);
+        int64_t expires = now_ms() + 14 * 60 * 1000, next_check = now_ms() + 2000;
+        for (;;) {
+            int ev = next_event(500);
+            if (ev == EV_BACK || ev == EV_IDLE) return 0;
+            if (ev == EV_OK || now_ms() > expires) break;   /* new code */
+            if (now_ms() < next_check) continue;
+            next_check = now_ms() + 2000;
+            int state = plex_pin_check(id);
+            if (state < 0) break;
+            if (state == 1) {
+                ui_draw_login(&display, code, have_qr ? qr : NULL, "Signed in. Looking for your server...");
+                osd_present(&display);
+                if (plex_discover() == 0) return 1;
+                if (!message_screen("Signed in, but no Plex server found",
+                                    "This Plex account has no server of its own.\nALT tries again."))
+                    return 0;
+                return 1;
+            }
+        }
+    }
+}
+
 static void browser(void) {
     static struct ui_state s;
     for (;;) {
-        if (plex_init() != 0) {
-            if (!message_screen("Plex: not signed in",
-                                "On the phone open XREAL Stream -> Plex -> Sign in.\n"
-                                "Enter the code at plex.tv/link, keep the glasses on the phone's USB.\n"
-                                "Then press ALT here."))
-                return;
+        int have = plex_init() == 0;
+        if (!have && plex_has_token() && plex_discover() == 0) have = 1;   /* token without addresses */
+        if (!have) {
+            if (!login_screen()) return;
             continue;
         }
-        ui_draw_message(&display, "Connecting...", plex_server());
+        ui_draw_message(&display, "Connecting...", "");
         osd_present(&display);
-        if (plex_connect() != 0 || (s.tab_count = plex_tabs(s.tabs, UI_MAX_TABS)) <= 0) {
-            if (!message_screen("Plex server not reachable",
-                                "The glasses reach the server through the phone.\n"
-                                "At home: phone on the home Wi-Fi. Outside: Plex remote access must be on.\n"
-                                "Sign in again on the phone to refresh the addresses."))
-                return;
-            continue;
-        }
-        break;
+        if (plex_connect() == 0 && (s.tab_count = plex_tabs(s.tabs, UI_MAX_TABS)) > 0) break;
+        /* the server may have new addresses: ask plex.tv again before giving up */
+        if (plex_discover() == 0 && plex_connect() == 0 && (s.tab_count = plex_tabs(s.tabs, UI_MAX_TABS)) > 0) break;
+        if (!message_screen("Plex server not reachable",
+                            "The glasses reach the server through the phone's internet.\n"
+                            "At home the phone should be on the home Wi-Fi;\n"
+                            "outside, Plex remote access must be on.\n"
+                            "ALT tries again."))
+            return;
     }
 
     /* start on Continue when it has something, otherwise on the first library */

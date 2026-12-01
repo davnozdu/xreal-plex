@@ -7,6 +7,7 @@ The stubs are generated from the objects' undefined symbols.
 """
 import argparse
 import subprocess
+import time
 import tempfile
 from pathlib import Path
 
@@ -31,8 +32,13 @@ __attribute__((naked)) void _start(void) {
 }
 """
 
-CFLAGS = ['--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-Wall', '-Wextra', '-Werror',
-          '-mcpu=cortex-a53', '-mfix-cortex-a53-835769', '-fno-stack-protector']
+BEARSSL = ROOT / 'third_party/bearssl'
+COMMON = ['--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-mcpu=cortex-a53', '-mfix-cortex-a53-835769',
+          '-fno-stack-protector', f'-I{BEARSSL}/inc',
+          # getentropy() is GLIBC_2.25; the stubs version everything as 2.17 -> /dev/urandom
+          '-DBR_USE_GETENTROPY=0', '-DBR_USE_URANDOM=1']
+CFLAGS = COMMON + ['-Wall', '-Wextra', '-Werror', f'-DBUILD_EPOCH={int(time.time())}LL']
+BEARSSL_FLAGS = COMMON + [f'-I{BEARSSL}/src', '-w']
 
 
 def make_stub(clang, out_dir, soname, symbols):
@@ -59,11 +65,20 @@ def main():
         crt = td / 'crt_start.c'
         crt.write_text(CRT_START)
         objects = []
-        for src in [crt] + [ROOT / 'src' / s for s in SOURCES]:
-            obj = td / (Path(src).stem + '.o')
-            subprocess.run([args.clang, *CFLAGS, '-isystem', f'{args.sysroot}/include', '-c', str(src),
-                            '-o', str(obj)], check=True)
+        jobs = [(src, CFLAGS) for src in [crt] + [ROOT / 'src' / s for s in SOURCES]]
+        jobs += [(src, BEARSSL_FLAGS) for src in sorted((BEARSSL / 'src').rglob('*.c'))]
+        procs = []
+        for i, (src, flags) in enumerate(jobs):
+            obj = td / f'{i:03d}_{Path(src).stem}.o'
+            procs.append(subprocess.Popen([args.clang, *flags, '-isystem', f'{args.sysroot}/include', '-c',
+                                           str(src), '-o', str(obj)]))
             objects.append(obj)
+            if len(procs) >= 8:
+                if procs.pop(0).wait() != 0:
+                    raise SystemExit('compile failed')
+        for proc in procs:
+            if proc.wait() != 0:
+                raise SystemExit('compile failed')
 
         defined, undefined = set(), set()
         for obj in objects:
@@ -76,6 +91,8 @@ def main():
                     defined.add(parts[2])
         need = undefined - defined
         print('imports:', ' '.join(sorted(need)))
+        if 'getentropy' in need:
+            raise SystemExit('getentropy needs GLIBC_2.25')
         stubs = td / 'stubs'
         stubs.mkdir()
         libs = {
