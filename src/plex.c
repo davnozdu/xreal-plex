@@ -306,7 +306,7 @@ static int http_do(const char *method, const char *base, const char *path, const
         br_sslio_init(&c->io, &c->sc.eng, raw_read, c, raw_write, c);
     }
 
-    char req[1536];
+    static char req[4608];
     int n = snprintf(req, sizeof(req),
                      "%s %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
                      "X-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nX-Plex-Product: XREAL Glasses\r\n"
@@ -805,19 +805,45 @@ static const char PROFILE[] =
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.level&value=42)"
     "+add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&name=audio.channels&value=2)";
 
+static void stream_query(char *out, size_t size, const char *rating_key, const char *session);
+
+/* Plex wants a decision call for the session before start.m3u8 (400 otherwise) */
+int plex_prepare_stream(const char *rating_key, const char *session) {
+    char *path = malloc(3200);
+    if (!path) return -1;
+    memcpy(path, "/video/:/transcode/universal/decision?", 39);
+    stream_query(path + 38, 3200 - 38, rating_key, session);
+    struct http_reply r;
+    int rc = api_get(path, &r, 15000);
+    free(path);
+    if (rc != 0) return -1;
+    char code[16] = "";
+    struct tag t;
+    for (const char *p = r.body; (p = next_tag(p, &t));)
+        if (!t.closing && !strcmp(t.name, "MediaContainer")) { attr(&t, "generalDecisionCode", code, sizeof(code)); break; }
+    plex_log("decision %s: %s", rating_key, code);
+    free(r.body);
+    return 0;
+}
+
 void plex_stream_url(char *out, size_t size, const char *rating_key, const char *session) {
+    int n = snprintf(out, size, "%s/video/:/transcode/universal/start.m3u8?", plex_server());
+    if (n > 0 && (size_t)n < size) stream_query(out + n, size - (size_t)n, rating_key, session);
+}
+
+static void stream_query(char *out, size_t size, const char *rating_key, const char *session) {
     char profile[sizeof(PROFILE) * 3], path[64], enc_path[96];
     url_encode(profile, sizeof(profile), PROFILE);
     snprintf(path, sizeof(path), "/library/metadata/%s", rating_key);
     url_encode(enc_path, sizeof(enc_path), path);
     snprintf(out, size,
-             "%s/video/:/transcode/universal/start.m3u8?path=%s&mediaIndex=0&partIndex=0&protocol=hls"
+             "path=%s&mediaIndex=0&partIndex=0&protocol=hls"
              "&fastSeek=1&directPlay=0&directStream=1&directStreamAudio=0&videoQuality=100"
              "&maxVideoBitrate=%d&videoResolution=%s&subtitles=burn&audioBoost=100&location=%s"
              "&session=%s&X-Plex-Session-Identifier=%s&X-Plex-Client-Identifier=%s"
              "&X-Plex-Product=XREAL%%20Glasses&X-Plex-Platform=Generic&X-Plex-Device=XREAL%%20One%%20Pro"
              "&X-Plex-Client-Profile-Extra=%s&X-Plex-Token=%s",
-             plex_server(), enc_path, bitrate, resolution,
+             enc_path, bitrate, resolution,
              (!strncmp(plex_server(), "http://192.168.", 15) || !strncmp(plex_server(), "http://10.", 10)) ? "lan" : "wan",
              session, session, client_id, profile, token);
 }

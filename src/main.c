@@ -13,6 +13,7 @@
 #include "plex.h"
 #include "ui.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
@@ -160,6 +161,62 @@ static void screen_close(void) {
 
 /* ------------------------------------------------------------------ playback */
 
+#define SESSION_FILE PLEX_CACHE "/session"
+#define PID_FILE "/tmp/xreal_plex.pid"
+
+/* only one video at a time: any other xreal_miniplay is asked to stop, then killed */
+static int find_players(pid_t *out, int max) {
+    int n = 0;
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < max) {
+        pid_t pid = (pid_t)atoi(e->d_name);
+        if (pid <= 0 || pid == getpid()) continue;
+        char path[64], comm[64] = "";
+        snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(comm, sizeof(comm), f) && !strncmp(comm, "xreal_miniplay", 14)) out[n++] = pid;
+        fclose(f);
+    }
+    closedir(d);
+    return n;
+}
+
+static void stop_other_players(void) {
+    pid_t pids[8];
+    int n = find_players(pids, 8);
+    if (!n) return;
+    plex_log("stopping %d other player(s)", n);
+    for (int i = 0; i < n; i++) kill(pids[i], SIGTERM);
+    for (int t = 0; t < 30 && find_players(pids, 8); t++) usleep(100000);
+    n = find_players(pids, 8);
+    for (int i = 0; i < n; i++) kill(pids[i], SIGKILL);
+}
+
+/* one xreal_plex: a second start leaves at once */
+static int single_instance(void) {
+    FILE *f = fopen(PID_FILE, "r");
+    if (f) {
+        int other = 0;
+        if (fscanf(f, "%d", &other) == 1 && other > 0 && other != getpid() && kill(other, 0) == 0) {
+            char path[64], comm[64] = "";
+            snprintf(path, sizeof(path), "/proc/%d/comm", other);
+            FILE *c = fopen(path, "r");
+            int same = c && fgets(comm, sizeof(comm), c) && !strncmp(comm, "xreal_plex", 10);
+            if (c) fclose(c);
+            fclose(f);
+            if (same) return 0;
+        } else {
+            fclose(f);
+        }
+    }
+    f = fopen(PID_FILE, "w");
+    if (f) { fprintf(f, "%d\n", (int)getpid()); fclose(f); }
+    return 1;
+}
+
 struct player_command {
     int64_t value;
     int32_t operation, reserved;
@@ -177,6 +234,15 @@ static int play(struct ui_details *u, int64_t start_ms) {
     const struct plex_details *info = &u->info;
     char session[33], url[3072];
     plex_new_session(session);
+    stop_other_players();
+    /* a session left over (killed player, crash) is closed on the server first */
+    char last[40] = "";
+    FILE *lf = fopen(SESSION_FILE, "r");
+    if (lf) { if (fgets(last, sizeof(last), lf)) last[strcspn(last, "\n")] = '\0'; fclose(lf); }
+    if (last[0]) plex_stop(last);
+    lf = fopen(SESSION_FILE, "w");
+    if (lf) { fputs(session, lf); fclose(lf); }
+    plex_prepare_stream(it->rating_key, session);
     plex_stream_url(url, sizeof(url), it->rating_key, session);
     plex_log("play %s from %lld ms, session %s (intro %lld-%lld, credits %lld)", it->rating_key, (long long)start_ms,
              session, (long long)info->intro_start, (long long)info->intro_end, (long long)info->credits_start);
@@ -267,6 +333,7 @@ static int play(struct ui_details *u, int64_t start_ms) {
     if (st.position_ms > 0 && !(finished && it->kind == PK_EPISODE))
         plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
     plex_stop(session);
+    unlink(SESSION_FILE);
     screen_open();
     alt_down_at = mode_down_at = 0;   /* the player had the buttons: a release now has no press */
     alt_taps = 0;
@@ -531,6 +598,10 @@ static void browser(void) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    if (!single_instance()) {
+        puts("xreal_plex: already running");
+        return 0;
+    }
     kfd = keys_open();
     if (kfd < 0) {
         puts("xreal_plex: cannot open the buttons");
@@ -544,6 +615,7 @@ int main(void) {
     plex_log("start");
     browser();
     plex_log("exit");
+    unlink(PID_FILE);
     screen_close();
     close(kfd);
     ui_reset_cache();

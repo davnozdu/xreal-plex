@@ -67,6 +67,7 @@ int plex_option(const char *name);   /* SKIP_INTRO, AUTOPLAY from the conf (defa
 /* poster as JPEG in the cache, path written to out; 0 = ok */
 int plex_image(const char *thumb, int w, int h, char *out, size_t out_size);
 /* HLS address for the player: H.264 <= 1080p, AAC stereo, BITRATE from the conf */
+int plex_prepare_stream(const char *rating_key, const char *session);
 void plex_stream_url(char *out, size_t size, const char *rating_key, const char *session);
 void plex_timeline(const char *rating_key, const char *state, int64_t time_ms, int64_t duration_ms,
                    const char *session);

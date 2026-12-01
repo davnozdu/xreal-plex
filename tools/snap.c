@@ -89,6 +89,7 @@ int main(int argc, char **argv) {
             char url[3000];
             char session[33];
             plex_new_session(session);
+            printf("prepare %d\n", plex_prepare_stream(it->rating_key, session));
             plex_stream_url(url, sizeof(url), it->rating_key, session);
             printf("url %zu chars\n%s\n", strlen(url), url);
         }
