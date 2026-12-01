@@ -295,22 +295,61 @@ void ui_draw_browser(struct osd *d, struct ui_state *s) {
     }
 }
 
+/* decodes a poster already in the disk cache into the memory cache */
+static int adopt_poster(const char *thumb, const char *file, int w, int h) {
+    if (!thumb[0] || find_poster(thumb, w, h)) return 0;
+    int slot = 0;
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        if (!cache[i].thumb[0]) { slot = i; break; }
+        if (cache[i].stamp < cache[slot].stamp) slot = i;
+    }
+    struct poster *p = &cache[slot];
+    free(p->px);
+    memset(p, 0, sizeof(*p));
+    snprintf(p->thumb, sizeof(p->thumb), "%s", thumb);
+    p->w = w;
+    p->h = h;
+    p->stamp = ++clock_stamp;
+    if (file[0]) p->px = decode(file, w, h);
+    p->failed = p->px == NULL;
+    return 1;
+}
+
+/* the page's posters in one parallel batch, then the next page into the disk cache */
 int ui_load_posters(struct ui_state *s, int (*stop)(void)) {
     struct ui_level *lv = ui_top(s);
     if (s->message || lv->list.count == 0) return 0;
-    int page = lv->cursor / UI_PER_PAGE, got = 0;
-    /* the selected card first, then the rest of the page */
-    int order[UI_PER_PAGE + 1], n = 0;
-    order[n++] = lv->cursor;
+    int page = lv->cursor / UI_PER_PAGE, got = 0, n = 0;
+    const char *thumbs[UI_PER_PAGE];
     for (int i = 0; i < UI_PER_PAGE; i++) {
         int idx = page * UI_PER_PAGE + i;
-        if (idx < lv->list.count && idx != lv->cursor) order[n++] = idx;
+        if (idx >= lv->list.count) break;
+        const char *t = lv->list.items[idx].thumb;
+        if (t[0] && !find_poster(t, UI_POSTER_W, UI_POSTER_H)) thumbs[n++] = t;
     }
-    for (int i = 0; i < n; i++) {
-        if (stop && stop()) break;
-        got |= load_poster(lv->list.items[order[i]].thumb, UI_POSTER_W, UI_POSTER_H);
+    if (n > 0) {
+        if (stop && stop()) return 0;
+        char files[UI_PER_PAGE][200];
+        plex_images(thumbs, n, UI_POSTER_W, UI_POSTER_H, files);
+        for (int i = 0; i < n; i++) got |= adopt_poster(thumbs[i], files[i], UI_POSTER_W, UI_POSTER_H);
+        return got;
     }
-    return got;
+    /* idle: warm the disk cache for the next page */
+    static char warmed[160];
+    char tag[160];
+    snprintf(tag, sizeof(tag), "%s#%d", lv->list.path, page + 1);
+    if (!strcmp(tag, warmed) || (stop && stop())) return 0;
+    snprintf(warmed, sizeof(warmed), "%s", tag);
+    for (int i = 0; i < UI_PER_PAGE; i++) {
+        int idx = (page + 1) * UI_PER_PAGE + i;
+        if (idx >= lv->list.count) break;
+        if (lv->list.items[idx].thumb[0]) thumbs[n++] = lv->list.items[idx].thumb;
+    }
+    if (n > 0) {
+        char files[UI_PER_PAGE][200];
+        plex_images(thumbs, n, UI_POSTER_W, UI_POSTER_H, files);
+    }
+    return 0;
 }
 
 #define PAGE_LOAD 60
@@ -334,6 +373,28 @@ int ui_push(struct ui_state *s, const struct plex_item *it) {
 
 void ui_pop(struct ui_state *s) {
     if (s->depth > 0) s->depth--;
+}
+
+int ui_switch_tab(struct ui_state *s, int tab) {
+    if (tab < 0 || tab >= s->tab_count) return -1;
+    /* keep the page we leave; a tab already loaded comes back without a request */
+    plex_list_free(&s->tab_lists[s->tab]);
+    s->tab_lists[s->tab] = s->levels[0].list;
+    s->tab_cursor[s->tab] = s->levels[0].cursor;
+    memset(&s->levels[0].list, 0, sizeof(s->levels[0].list));
+    s->tab = tab;
+    s->depth = 0;
+    if (s->tab_lists[tab].items) {
+        s->levels[0].list = s->tab_lists[tab];
+        s->levels[0].cursor = s->tab_cursor[tab];
+        memset(&s->tab_lists[tab], 0, sizeof(s->tab_lists[tab]));
+        return 0;
+    }
+    return ui_open_tab(s, tab);
+}
+
+void ui_forget_tab(struct ui_state *s, int tab) {
+    if (tab >= 0 && tab < UI_MAX_TABS) plex_list_free(&s->tab_lists[tab]);
 }
 
 int ui_open_tab(struct ui_state *s, int tab) {
@@ -373,6 +434,7 @@ void ui_details_setup(struct ui_details *u) {
     } else {
         snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "PLAY");
     }
+    if (it->kind == PK_EPISODE && it->parent_key[0]) snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "EPISODES");
     snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "BACK");
     if (u->button >= u->buttons) u->button = 0;
 }

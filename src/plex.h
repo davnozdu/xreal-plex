@@ -23,6 +23,8 @@ struct plex_item {
     char sub[112];         /* second line: year, S1 E3, number of episodes... */
     char key[96];          /* children path (folder, show, season) or /library/metadata/N */
     char rating_key[16];
+    char parent_key[16];   /* season of an episode */
+    int index;
     char thumb[96];        /* poster path on the server */
     int64_t duration_ms, offset_ms;
     int year, rating10, viewed, leaves, viewed_leaves;
@@ -39,6 +41,7 @@ struct plex_details {
     char heading[160];     /* full title line */
     char info[160];        /* year · duration · rating · genres */
     char summary[2400];
+    int64_t intro_start, intro_end, credits_start;   /* markers, -1 when absent */
 };
 
 struct plex_tab {
@@ -56,6 +59,11 @@ int plex_list_more(struct plex_list *l, int size);
 void plex_list_reset(struct plex_list *l, const char *path);
 void plex_list_free(struct plex_list *l);
 int plex_details(const char *rating_key, struct plex_details *d);
+/* next episode in the same season (or the first of the next season); 0 = found */
+int plex_next_episode(const struct plex_item *episode, char *rating_key, size_t size);
+/* fetches several posters at once into the cache; files[i][0] == 0 when one failed */
+int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[200]);
+int plex_option(const char *name);   /* SKIP_INTRO, AUTOPLAY from the conf (default 1) */
 /* poster as JPEG in the cache, path written to out; 0 = ok */
 int plex_image(const char *thumb, int w, int h, char *out, size_t out_size);
 /* HLS address for the player: H.264 <= 1080p, AAC stereo, BITRATE from the conf */

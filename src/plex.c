@@ -39,6 +39,13 @@ static int url_count;
 static int current = -1;
 static int bitrate = 8000;
 static char resolution[16] = "1920x1080";
+static int skip_intro = 1, autoplay = 1;
+
+int plex_option(const char *name) {
+    if (!strcmp(name, "SKIP_INTRO")) return skip_intro;
+    if (!strcmp(name, "AUTOPLAY")) return autoplay;
+    return 0;
+}
 
 static int64_t now_ms(void);
 static void copy(char *dst, size_t size, const char *src);
@@ -89,6 +96,8 @@ int plex_init(void) {
         else if (!strcmp(line, "CLIENT")) copy(client_id, sizeof(client_id), v);
         else if (!strcmp(line, "BITRATE")) { int b = atoi(v); if (b >= 500 && b <= 80000) bitrate = b; }
         else if (!strcmp(line, "RESOLUTION")) copy(resolution, sizeof(resolution), v);
+        else if (!strcmp(line, "SKIP_INTRO")) skip_intro = atoi(v) != 0;
+        else if (!strcmp(line, "AUTOPLAY")) autoplay = atoi(v) != 0;
         else if (!strcmp(line, "URL") && url_count < MAX_URLS && !strncmp(v, "http://", 7))
             copy(urls[url_count++], sizeof(urls[0]), v);
     }
@@ -112,8 +121,9 @@ static int save_conf(void) {
     snprintf(tmp, sizeof(tmp), "%s.new", PLEX_CONF);
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
-    fprintf(f, "# written by xreal_plex (sign-in on the glasses)\nTOKEN=%s\nCLIENT=%s\nBITRATE=%d\nRESOLUTION=%s\n",
-            token, client_id, bitrate, resolution);
+    fprintf(f, "# written by xreal_plex (sign-in on the glasses)\nTOKEN=%s\nCLIENT=%s\nBITRATE=%d\nRESOLUTION=%s\n"
+               "SKIP_INTRO=%d\nAUTOPLAY=%d\n",
+            token, client_id, bitrate, resolution, skip_intro, autoplay);
     for (int i = 0; i < url_count; i++) fprintf(f, "URL=%s\n", urls[i]);
     int ok = fclose(f) == 0;
     return ok && rename(tmp, PLEX_CONF) == 0 ? 0 : -1;
@@ -528,6 +538,8 @@ static void fill_item(const struct tag *t, struct plex_item *it, const char *lis
     memset(it, 0, sizeof(*it));
     attr(t, "type", type, sizeof(type));
     attr(t, "ratingKey", it->rating_key, sizeof(it->rating_key));
+    attr(t, "parentRatingKey", it->parent_key, sizeof(it->parent_key));
+    it->index = (int)attr_long(t, "index");
     it->year = (int)attr_long(t, "year");
     it->duration_ms = attr_ll(t, "duration");
     it->offset_ms = attr_ll(t, "viewOffset");
@@ -686,7 +698,8 @@ int plex_list_more(struct plex_list *l, int size) {
 int plex_details(const char *rating_key, struct plex_details *d) {
     memset(d, 0, sizeof(*d));
     char path[96];
-    snprintf(path, sizeof(path), "/library/metadata/%s", rating_key);
+    snprintf(path, sizeof(path), "/library/metadata/%s?includeMarkers=1", rating_key);
+    d->intro_start = d->intro_end = d->credits_start = -1;
     struct http_reply r;
     if (api_get(path, &r, 8000) != 0) return -1;
     int depth = 0, found = 0, genres = 0, in_media = 0;
@@ -710,6 +723,12 @@ int plex_details(const char *rating_key, struct plex_details *d) {
             if (d->item.year) { snprintf(v, sizeof(v), "%d", d->item.year); join(d->info, sizeof(d->info), "", v); }
             if (d->item.duration_ms > 0) { format_duration(v, sizeof(v), d->item.duration_ms); join(d->info, sizeof(d->info), "", v); }
             if (d->item.rating10) { snprintf(v, sizeof(v), "%d.%d", d->item.rating10 / 10, d->item.rating10 % 10); join(d->info, sizeof(d->info), "", v); }
+        } else if (found && depth == 2 && !strcmp(t.name, "Marker")) {
+            char type[16];
+            attr(&t, "type", type, sizeof(type));
+            long long s = attr_ll(&t, "startTimeOffset"), e = attr_ll(&t, "endTimeOffset");
+            if (!strcmp(type, "intro") && d->intro_start < 0 && e > s) { d->intro_start = s; d->intro_end = e; }
+            else if (!strcmp(type, "credits") && (d->credits_start < 0 || s < d->credits_start)) d->credits_start = s;
         } else if (found && depth == 2 && !strcmp(t.name, "Genre") && genres < 3) {
             char g[40];
             attr(&t, "tag", g, sizeof(g));
@@ -794,11 +813,13 @@ void plex_stream_url(char *out, size_t size, const char *rating_key, const char 
     snprintf(out, size,
              "%s/video/:/transcode/universal/start.m3u8?path=%s&mediaIndex=0&partIndex=0&protocol=hls"
              "&fastSeek=1&directPlay=0&directStream=1&directStreamAudio=0&videoQuality=100"
-             "&maxVideoBitrate=%d&videoResolution=%s&subtitles=burn&audioBoost=100&location=lan"
+             "&maxVideoBitrate=%d&videoResolution=%s&subtitles=burn&audioBoost=100&location=%s"
              "&session=%s&X-Plex-Session-Identifier=%s&X-Plex-Client-Identifier=%s"
              "&X-Plex-Product=XREAL%%20Glasses&X-Plex-Platform=Generic&X-Plex-Device=XREAL%%20One%%20Pro"
              "&X-Plex-Client-Profile-Extra=%s&X-Plex-Token=%s",
-             plex_server(), enc_path, bitrate, resolution, session, session, client_id, profile, token);
+             plex_server(), enc_path, bitrate, resolution,
+             (!strncmp(plex_server(), "http://192.168.", 15) || !strncmp(plex_server(), "http://10.", 10)) ? "lan" : "wan",
+             session, session, client_id, profile, token);
 }
 
 void plex_timeline(const char *rating_key, const char *state, int64_t time_ms, int64_t duration_ms,
@@ -946,4 +967,150 @@ int plex_discover(void) {
     current = -1;
     plex_log("discover: server %s, %d addresses, first %s", name, url_count, urls[0]);
     return save_conf();
+}
+
+int plex_next_episode(const struct plex_item *ep, char *rating_key, size_t size) {
+    if (!ep->parent_key[0]) return -1;
+    char path[96];
+    snprintf(path, sizeof(path), "/library/metadata/%s/children", ep->parent_key);
+    struct plex_list l;
+    memset(&l, 0, sizeof(l));
+    plex_list_reset(&l, path);
+    while (plex_list_more(&l, 100) > 0) {}
+    int found = -1;
+    for (int i = 0; i < l.count; i++) {
+        if (!strcmp(l.items[i].rating_key, ep->rating_key) && i + 1 < l.count) {
+            copy(rating_key, size, l.items[i + 1].rating_key);
+            found = 0;
+            break;
+        }
+    }
+    plex_list_free(&l);
+    if (found == 0) return 0;
+    /* last of the season: first episode of the next season */
+    struct http_reply r;
+    snprintf(path, sizeof(path), "/library/metadata/%s", ep->parent_key);
+    if (api_get(path, &r, 6000) != 0) return -1;
+    char show[16] = "";
+    long season = 0;
+    struct tag t;
+    for (const char *p = r.body; (p = next_tag(p, &t));)
+        if (!t.closing && !strcmp(t.name, "Directory")) {
+            attr(&t, "parentRatingKey", show, sizeof(show));
+            season = attr_long(&t, "index");
+            break;
+        }
+    free(r.body);
+    if (!show[0]) return -1;
+    snprintf(path, sizeof(path), "/library/metadata/%s/children", show);
+    memset(&l, 0, sizeof(l));
+    plex_list_reset(&l, path);
+    while (plex_list_more(&l, 100) > 0) {}
+    char next_season[96] = "";
+    for (int i = 0; i < l.count; i++)
+        if (l.items[i].kind == PK_SEASON && l.items[i].index == season + 1) { copy(next_season, sizeof(next_season), l.items[i].key); break; }
+    plex_list_free(&l);
+    if (!next_season[0]) return -1;
+    memset(&l, 0, sizeof(l));
+    plex_list_reset(&l, next_season);
+    plex_list_more(&l, 5);
+    if (l.count > 0) { copy(rating_key, size, l.items[0].rating_key); found = 0; }
+    plex_list_free(&l);
+    return found;
+}
+
+/* several /photo/:/transcode requests in parallel on plain HTTP: the server converts
+ * them at the same time, so a page of posters costs about one round trip */
+int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[200]) {
+    enum { MAXP = 12 };
+    if (n > MAXP) n = MAXP;
+    if (plex_connect() != 0) return -1;
+    struct target t;
+    if (parse_base(urls[current], &t) != 0 || t.tls) return -1;
+    struct job { int fd, state; char *buf; size_t used, cap; char req[700]; size_t sent, len; } jobs[MAXP];
+    int64_t deadline = now_ms() + 8000;
+    int got = 0, active = 0;
+    mkdir(PLEX_CACHE, 0755);
+    mkdir(PLEX_CACHE "/img", 0755);
+    for (int i = 0; i < n; i++) {
+        struct job *j = &jobs[i];
+        memset(j, 0, sizeof(*j));
+        j->fd = -1;
+        char key[160];
+        snprintf(key, sizeof(key), "%s@%dx%d", thumbs[i], w, h);
+        snprintf(files[i], 200, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
+        if (!thumbs[i][0]) { files[i][0] = '\0'; continue; }
+        if (access(files[i], R_OK) == 0) { got++; continue; }
+        char enc[256];
+        url_encode(enc, sizeof(enc), thumbs[i]);
+        j->len = (size_t)snprintf(j->req, sizeof(j->req),
+                                  "GET /photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=%s HTTP/1.1\r\n"
+                                  "Host: %s:%d\r\nX-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nConnection: close\r\n\r\n",
+                                  w, h, enc, t.host, t.port, token, client_id);
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)t.port);
+        inet_pton(AF_INET, t.host, &addr.sin_addr);
+        j->fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (j->fd < 0) continue;
+        fcntl(j->fd, F_SETFL, fcntl(j->fd, F_GETFL, 0) | O_NONBLOCK);
+        if (connect(j->fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 && errno != EINPROGRESS) { close(j->fd); j->fd = -1; continue; }
+        j->state = 1;   /* connecting / sending */
+        active++;
+    }
+    while (active > 0 && now_ms() < deadline) {
+        struct pollfd p[MAXP];
+        int map[MAXP], np = 0;
+        for (int i = 0; i < n; i++)
+            if (jobs[i].fd >= 0) { p[np].fd = jobs[i].fd; p[np].events = jobs[i].state == 1 ? POLLOUT : POLLIN; p[np].revents = 0; map[np++] = i; }
+        if (poll(p, (nfds_t)np, (int)(deadline - now_ms())) <= 0) break;
+        for (int k = 0; k < np; k++) {
+            struct job *j = &jobs[map[k]];
+            if (!p[k].revents) continue;
+            int done = 0;
+            if (j->state == 1) {
+                ssize_t s = send(j->fd, j->req + j->sent, j->len - j->sent, MSG_NOSIGNAL);
+                if (s < 0 && errno != EAGAIN) done = -1;
+                else if (s > 0 && (j->sent += (size_t)s) == j->len) j->state = 2;
+            } else {
+                if (j->used + 8192 > j->cap) {
+                    j->cap = j->cap ? j->cap * 2 : 65536;
+                    char *nb = j->cap <= (1 << 21) ? realloc(j->buf, j->cap) : NULL;
+                    if (!nb) done = -1; else j->buf = nb;
+                }
+                if (!done) {
+                    ssize_t rd = read(j->fd, j->buf + j->used, j->cap - j->used - 1);
+                    if (rd > 0) j->used += (size_t)rd;
+                    else if (rd == 0) done = 1;
+                    else if (errno != EAGAIN) done = -1;
+                }
+            }
+            if (!done) continue;
+            close(j->fd);
+            j->fd = -1;
+            active--;
+            if (done == 1 && j->used > 12 && !strncmp(j->buf, "HTTP/1.", 7) && atoi(j->buf + 9) == 200) {
+                j->buf[j->used] = '\0';
+                char *body = strstr(j->buf, "\r\n\r\n");
+                if (body) {
+                    *body = '\0';
+                    body += 4;
+                    int len = (int)(j->used - (size_t)(body - j->buf));
+                    if (strstr(j->buf, "chunked")) len = dechunk(body, len);
+                    char tmp[220];
+                    snprintf(tmp, sizeof(tmp), "%s.part", files[map[k]]);
+                    FILE *f = fopen(tmp, "wb");
+                    if (f && fwrite(body, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0 && rename(tmp, files[map[k]]) == 0) got++;
+                    else { if (f) fclose(f); unlink(tmp); }
+                }
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (jobs[i].fd >= 0) close(jobs[i].fd);
+        free(jobs[i].buf);
+        if (access(files[i], R_OK) != 0) files[i][0] = '\0';
+    }
+    return got;
 }

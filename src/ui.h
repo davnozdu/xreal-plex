@@ -27,6 +27,8 @@ struct ui_state {
     int depth;                 /* levels[depth] is on screen */
     int focus;
     const char *message;       /* shown instead of the grid (loading, errors) */
+    struct plex_list tab_lists[UI_MAX_TABS];   /* pages of the tabs not on screen */
+    int tab_cursor[UI_MAX_TABS];
 };
 
 struct ui_level *ui_top(struct ui_state *s);
@@ -39,7 +41,7 @@ int ui_load_posters(struct ui_state *s, int (*stop)(void));
 struct ui_details {
     struct plex_details info;
     int button, buttons;
-    char labels[3][32];
+    char labels[4][32];
 };
 void ui_details_setup(struct ui_details *u);
 void ui_draw_details(struct osd *d, struct ui_details *u);
@@ -50,6 +52,8 @@ int ui_push(struct ui_state *s, const struct plex_item *it);
 void ui_pop(struct ui_state *s);
 /* tab switch: drops the levels and loads the tab's first page */
 int ui_open_tab(struct ui_state *s, int tab);
+int ui_switch_tab(struct ui_state *s, int tab);
+void ui_forget_tab(struct ui_state *s, int tab);
 /* loads the next page when the cursor gets near the end of what is loaded */
 void ui_ensure_loaded(struct ui_state *s);
 

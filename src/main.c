@@ -50,15 +50,40 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* presses read ahead by key_waiting(); releases and SYN are dropped there */
+static int pending[16], pending_count;
+
+static void pump_keys(void) {
+    struct input_event ev;
+    while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+        if (ev.type != EV_KEY || ev.value != 1) continue;
+        last_key = now_ms();
+        if (ev.code == KEY_CODE_ALT) {
+            alt_taps++;
+            alt_deadline = now_ms() + DOUBLE_TAP_MS;
+            continue;
+        }
+        int e = ev.code == KEY_CODE_UP ? EV_NEXT : ev.code == KEY_CODE_DOWN ? EV_PREV : ev.code == KEY_CODE_MODE ? EV_OK : EV_NONE;
+        if (e != EV_NONE && pending_count < 16) pending[pending_count++] = e;
+    }
+}
+
+/* a real press is waiting (not a release) */
 static int key_waiting(void) {
-    struct pollfd p = {.fd = kfd, .events = POLLIN};
-    return alt_taps > 0 || poll(&p, 1, 0) > 0;
+    pump_keys();
+    return pending_count > 0 || alt_taps > 0;
 }
 
 /* next button event; waits at most timeout_ms (EV_NONE on timeout) */
 static int next_event(int timeout_ms) {
     int64_t until = now_ms() + timeout_ms;
     for (;;) {
+        pump_keys();
+        if (pending_count > 0) {
+            int e = pending[0];
+            memmove(pending, pending + 1, (size_t)--pending_count * sizeof(pending[0]));
+            return e;
+        }
         int64_t now = now_ms();
         if (alt_taps && now >= alt_deadline) {
             int taps = alt_taps;
@@ -73,21 +98,7 @@ static int next_event(int timeout_ms) {
         }
         if (wait < 0) wait = 0;
         struct pollfd p = {.fd = kfd, .events = POLLIN};
-        if (poll(&p, 1, wait) > 0) {
-            struct input_event ev;
-            while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type != EV_KEY || ev.value != 1) continue;
-                last_key = now_ms();
-                if (ev.code == KEY_CODE_UP) return EV_NEXT;
-                if (ev.code == KEY_CODE_DOWN) return EV_PREV;
-                if (ev.code == KEY_CODE_MODE) return EV_OK;
-                if (ev.code == KEY_CODE_ALT) {
-                    alt_taps++;
-                    alt_deadline = now_ms() + DOUBLE_TAP_MS;
-                }
-            }
-            continue;
-        }
+        if (poll(&p, 1, wait) > 0) continue;   /* pump_keys() at the top reads it */
         if (now_ms() >= until && !alt_taps) return EV_NONE;
     }
 }
@@ -105,94 +116,136 @@ static void screen_close(void) {
 
 /* ------------------------------------------------------------------ playback */
 
-static void play(struct ui_details *u, int64_t start_ms) {
+struct player_command {
+    int64_t value;
+    int32_t operation, reserved;
+};
+enum { CMD_SEEK = 3, CMD_STOP = 5 };
+
+static void send_cmd(int fd, int op, int64_t value) {
+    struct player_command cmd = {.value = value, .operation = op};
+    if (fd >= 0) (void)!write(fd, &cmd, sizeof(cmd));
+}
+
+/* 1 = reached the credits / the end (go on with the next episode), 0 = stopped by the user */
+static int play(struct ui_details *u, int64_t start_ms) {
     const struct plex_item *it = &u->info.item;
+    const struct plex_details *info = &u->info;
     char session[33], url[3072];
     plex_new_session(session);
     plex_stream_url(url, sizeof(url), it->rating_key, session);
-    plex_log("play %s from %lld ms, session %s", it->rating_key, (long long)start_ms, session);
+    plex_log("play %s from %lld ms, session %s (intro %lld-%lld, credits %lld)", it->rating_key, (long long)start_ms,
+             session, (long long)info->intro_start, (long long)info->intro_end, (long long)info->credits_start);
 
     ui_draw_playing(&display, u->info.heading);
     osd_present(&display);
     screen_close();
 
-    int fds[2];
-    if (pipe(fds) != 0) fds[0] = fds[1] = -1;
-    if (fds[1] >= 0) fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL, 0) | O_NONBLOCK);
+    int st_fds[2] = {-1, -1}, ctl_fds[2] = {-1, -1};
+    if (pipe(st_fds) != 0) st_fds[0] = st_fds[1] = -1;
+    if (pipe(ctl_fds) != 0) ctl_fds[0] = ctl_fds[1] = -1;
+    if (st_fds[1] >= 0) fcntl(st_fds[1], F_SETFL, fcntl(st_fds[1], F_GETFL, 0) | O_NONBLOCK);
+    if (ctl_fds[0] >= 0) fcntl(ctl_fds[0], F_SETFL, fcntl(ctl_fds[0], F_GETFL, 0) | O_NONBLOCK);
     pid_t pid = fork();
     if (pid == 0) {
         int log = open(PLAYER_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (log >= 0) { dup2(log, 1); dup2(log, 2); }
-        if (fds[0] >= 0) close(fds[0]);
+        if (st_fds[0] >= 0) close(st_fds[0]);
+        if (ctl_fds[1] >= 0) close(ctl_fds[1]);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
-        char start[24], status[16];
+        char start[24], status[16], control[16];
         snprintf(start, sizeof(start), "%lld", (long long)start_ms);
-        snprintf(status, sizeof(status), "%d", fds[1]);
-        if (fds[1] >= 0)
-            execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, "--status-fd", status, url, (char *)NULL);
+        snprintf(status, sizeof(status), "%d", st_fds[1]);
+        snprintf(control, sizeof(control), "%d", ctl_fds[0]);
+        if (st_fds[1] >= 0 && ctl_fds[0] >= 0)
+            execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, "--status-fd", status,
+                  "--control-fd", control, url, (char *)NULL);
         execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, url, (char *)NULL);
         _exit(127);
     }
-    if (fds[1] >= 0) close(fds[1]);
+    if (st_fds[1] >= 0) close(st_fds[1]);
+    if (ctl_fds[0] >= 0) close(ctl_fds[0]);
+    int fd = st_fds[0], ctl = ctl_fds[1];
 
     struct player_status st = {.position_ms = start_ms, .duration_ms = it->duration_ms};
     int64_t last_report = 0;
-    int last_phase = -1, status = 0;
+    int last_phase = -1, status = 0, intro_done = start_ms >= info->intro_end, finished = 0;
     if (pid > 0) {
         for (;;) {
-            if (fds[0] >= 0) {
-                struct pollfd p = {.fd = fds[0], .events = POLLIN};
-                if (poll(&p, 1, 1000) > 0) {
+            if (fd >= 0) {
+                struct pollfd p = {.fd = fd, .events = POLLIN};
+                if (poll(&p, 1, 500) > 0) {
                     struct player_status s;
-                    ssize_t n = read(fds[0], &s, sizeof(s));
-                    if (n == (ssize_t)sizeof(s) && s.phase >= 0) {
+                    ssize_t n;
+                    while ((n = read(fd, &s, sizeof(s))) == (ssize_t)sizeof(s)) {
+                        if (s.phase < 0) continue;   /* audio track info */
                         if (s.position_ms > 0) st.position_ms = s.position_ms;
                         if (s.duration_ms > 0) st.duration_ms = s.duration_ms;
                         st.phase = s.phase;
-                    } else if (n == 0) {
-                        close(fds[0]);
-                        fds[0] = -1;
                     }
+                    if (n == 0) { close(fd); fd = -1; }
                 }
             } else {
                 usleep(500000);
             }
-            if (waitpid(pid, &status, WNOHANG) == pid) break;
+            if (waitpid(pid, &status, WNOHANG) == pid) { pid = -1; break; }
+            int64_t pos = st.position_ms;
+            /* skip the intro once, as soon as playback is inside it */
+            if (!intro_done && plex_option("SKIP_INTRO") && info->intro_start >= 0 && st.phase == PHASE_PLAYING &&
+                pos >= info->intro_start && pos < info->intro_end - 2000) {
+                plex_log("skip intro %lld -> %lld", (long long)pos, (long long)info->intro_end);
+                send_cmd(ctl, CMD_SEEK, info->intro_end);
+                intro_done = 1;
+            }
+            /* end credits of an episode: on to the next one */
+            if (!finished && it->kind == PK_EPISODE && plex_option("AUTOPLAY") && info->credits_start > 0 &&
+                st.phase == PHASE_PLAYING && pos >= info->credits_start) {
+                plex_log("credits at %lld: next episode", (long long)pos);
+                finished = 1;
+                plex_timeline(it->rating_key, "stopped", st.duration_ms, st.duration_ms, session);
+                send_cmd(ctl, CMD_STOP, 0);
+            }
+            if (st.phase == PHASE_ENDED) finished = 1;
             int64_t now = now_ms();
             int phase = st.phase == PHASE_PAUSED ? PHASE_PAUSED : PHASE_PLAYING;
-            if (st.position_ms > 0 && (now - last_report > 10000 || phase != last_phase)) {
-                plex_timeline(it->rating_key, phase == PHASE_PAUSED ? "paused" : "playing",
-                              st.position_ms, st.duration_ms, session);
+            if (pos > 0 && (now - last_report > 10000 || phase != last_phase)) {
+                plex_timeline(it->rating_key, phase == PHASE_PAUSED ? "paused" : "playing", pos, st.duration_ms, session);
                 last_report = now;
                 last_phase = phase;
             }
         }
     }
-    if (fds[0] >= 0) close(fds[0]);
-    plex_log("player done: exit %d, position %lld / %lld", WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-             (long long)st.position_ms, (long long)st.duration_ms);
-    if (st.position_ms > 0) plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
+    if (fd >= 0) close(fd);
+    if (ctl >= 0) close(ctl);
+    if (st.duration_ms > 0 && st.position_ms > st.duration_ms - 30000) finished = 1;
+    plex_log("player done: exit %d, position %lld / %lld%s", WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+             (long long)st.position_ms, (long long)st.duration_ms, finished ? ", finished" : "");
+    if (st.position_ms > 0 && !(finished && it->kind == PK_EPISODE))
+        plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
     plex_stop(session);
     screen_open();
+    return finished;
 }
 
 /* ------------------------------------------------------------------- screens */
 
-/* 0 = back, 1 = something was played (lists may have changed) */
+/* 0 = back, 1 = something was played (lists may have changed), 2 = show the episodes */
+static struct ui_details details;
+
 static int details_screen(const struct plex_item *it) {
-    static struct ui_details u;
-    memset(&u, 0, sizeof(u));
+    struct ui_details *u = &details;
+    memset(u, 0, sizeof(*u));
     ui_draw_playing(&display, it->title);
     osd_present(&display);
-    if (plex_details(it->rating_key, &u.info) != 0) return 0;
-    ui_details_setup(&u);
+    if (plex_details(it->rating_key, &u->info) != 0) return 0;
+    ui_details_setup(u);
     int played = 0, dirty = 1;
     for (;;) {
         if (dirty) {
-            ui_draw_details(&display, &u);
+            ui_draw_details(&display, u);
             osd_present(&display);
-            if (!key_waiting() && ui_load_details_poster(&u)) {
-                ui_draw_details(&display, &u);
+            if (!key_waiting() && ui_load_details_poster(u)) {
+                ui_draw_details(&display, u);
                 osd_present(&display);
             }
             dirty = 0;
@@ -200,20 +253,50 @@ static int details_screen(const struct plex_item *it) {
         int ev = next_event(1000);
         if (ev == EV_NONE) continue;
         if (ev == EV_BACK || ev == EV_IDLE) return played;
-        if (ev == EV_NEXT) u.button = (u.button + 1) % u.buttons;
-        else if (ev == EV_PREV) u.button = (u.button + u.buttons - 1) % u.buttons;
+        if (ev == EV_NEXT) u->button = (u->button + 1) % u->buttons;
+        else if (ev == EV_PREV) u->button = (u->button + u->buttons - 1) % u->buttons;
         else if (ev == EV_OK) {
-            const char *label = u.labels[u.button];
+            const char *label = u->labels[u->button];
             if (!strcmp(label, "BACK")) return played;
-            int64_t start = !strncmp(label, "RESUME", 6) ? u.info.item.offset_ms : 0;
-            play(&u, start);
-            played = 1;
+            if (!strcmp(label, "EPISODES")) return 2;
+            int64_t start = !strncmp(label, "RESUME", 6) ? u->info.item.offset_ms : 0;
+            for (;;) {
+                int finished = play(u, start);
+                played = 1;
+                char next[16] = "";
+                if (finished && u->info.item.kind == PK_EPISODE && plex_option("AUTOPLAY") &&
+                    plex_next_episode(&u->info.item, next, sizeof(next)) == 0) {
+                    /* a few seconds to cancel with 2x ALT */
+                    struct plex_details nd;
+                    if (plex_details(next, &nd) != 0) break;
+                    char line[200];
+                    snprintf(line, sizeof(line), "Next: %s", nd.heading);
+                    int cancel = 0;
+                    for (int left = 5; left > 0 && !cancel; left--) {
+                        char sub[64];
+                        snprintf(sub, sizeof(sub), "Starts in %d s.  2x ALT stays here.", left);
+                        ui_draw_message(&display, line, sub);
+                        osd_present(&display);
+                        int64_t until = now_ms() + 1000;
+                        while (now_ms() < until) {
+                            int e = next_event((int)(until - now_ms()));
+                            if (e == EV_BACK) { cancel = 1; break; }
+                            if (e == EV_OK) { left = 1; break; }
+                        }
+                    }
+                    if (cancel) break;
+                    u->info = nd;
+                    start = nd.item.offset_ms > 0 && nd.item.offset_ms < nd.item.duration_ms - 60000 ? nd.item.offset_ms : 0;
+                    continue;
+                }
+                break;
+            }
             /* fresh resume point and buttons */
             char rk[16];
-            snprintf(rk, sizeof(rk), "%s", u.info.item.rating_key);
-            plex_details(rk, &u.info);
-            u.button = 0;
-            ui_details_setup(&u);
+            snprintf(rk, sizeof(rk), "%s", u->info.item.rating_key);
+            plex_details(rk, &u->info);
+            u->button = 0;
+            ui_details_setup(u);
         }
         dirty = 1;
     }
@@ -333,7 +416,7 @@ static void browser(void) {
                 s.tab = tab;
                 ui_draw_browser(&display, &s);
                 osd_present(&display);
-                s.message = ui_open_tab(&s, tab) == 0 ? NULL : "Cannot load this library";
+                s.message = ui_switch_tab(&s, tab) == 0 ? NULL : "Cannot load this library";
             } else if (ev == EV_OK && lv->list.count > 0) {
                 s.focus = FOCUS_GRID;
             }
@@ -352,7 +435,20 @@ static void browser(void) {
         } else if (ev == EV_OK && lv->list.count > 0) {
             struct plex_item it = lv->list.items[lv->cursor];
             if (it.kind == PK_MOVIE || it.kind == PK_EPISODE || it.kind == PK_OTHER) {
-                if (details_screen(&it)) {
+                int r = details_screen(&it);
+                if (r == 2) {
+                    /* the episode's season, cursor on this episode */
+                    struct plex_item season = {0};
+                    season.kind = PK_SEASON;
+                    snprintf(season.key, sizeof(season.key), "/library/metadata/%s/children", details.info.item.parent_key);
+                    snprintf(season.title, sizeof(season.title), "%s", details.info.item.title);
+                    if (ui_push(&s, &season) == 0) {
+                        struct ui_level *top = ui_top(&s);
+                        for (int i = 0; i < top->list.count; i++)
+                            if (!strcmp(top->list.items[i].rating_key, details.info.item.rating_key)) top->cursor = i;
+                    }
+                } else if (r == 1) {
+                    ui_forget_tab(&s, 0);   /* Continue changed */
                     reload_top(&s);
                     if (s.tab == 0 && s.depth == 0 && s.levels[0].list.count == 0) s.focus = FOCUS_TABS;
                 }
