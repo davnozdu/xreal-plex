@@ -340,12 +340,8 @@ static int details_screen(const struct plex_item *it) {
                 }
                 break;
             }
-            /* fresh resume point and buttons */
-            char rk[16];
-            snprintf(rk, sizeof(rk), "%s", u->info.item.rating_key);
-            plex_details(rk, &u->info);
-            u->button = 0;
-            ui_details_setup(u);
+            /* the player was closed: back to the page the film was chosen on */
+            return played;
         }
         dirty = 1;
     }
