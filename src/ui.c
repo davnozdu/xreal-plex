@@ -4,6 +4,7 @@
 #include "ui.h"
 
 #include <fcntl.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,36 @@ struct poster {
 
 static struct poster cache[CACHE_SLOTS];
 static unsigned clock_stamp;
+
+/* ------------------------------------------------------------------ cpu boost */
+
+/* While a page of posters is decoded the clock is lifted to the vendor "over" step
+ * (1584 MHz, the same step cpufreqd uses for AI HDR) and put back right after, to the
+ * ceiling that was there before (cpufreqd's or the vendor's). */
+#define CPU_MAX "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"
+#define CPU_BOOST_KHZ 1584000
+static long cpu_saved;
+
+static void cpu_boost(int on) {
+    if (on) {
+        if (cpu_saved) return;
+        FILE *f = fopen(CPU_MAX, "r");
+        if (!f) return;
+        long cur = 0;
+        if (fscanf(f, "%ld", &cur) != 1) cur = 0;
+        fclose(f);
+        if (cur <= 0 || cur >= CPU_BOOST_KHZ || access("/usrdata/opt/cpufreq.off", F_OK) == 0) return;
+        f = fopen(CPU_MAX, "w");
+        if (!f) return;
+        fprintf(f, "%d\n", CPU_BOOST_KHZ);
+        fclose(f);
+        cpu_saved = cur;
+    } else if (cpu_saved) {
+        FILE *f = fopen(CPU_MAX, "w");
+        if (f) { fprintf(f, "%ld\n", cpu_saved); fclose(f); }
+        cpu_saved = 0;
+    }
+}
 
 /* ------------------------------------------------------------------ pictures */
 
@@ -330,8 +361,17 @@ int ui_load_posters(struct ui_state *s, int (*stop)(void)) {
     if (n > 0) {
         if (stop && stop()) return 0;
         char files[UI_PER_PAGE][200];
+        cpu_boost(1);
+        struct timespec t0, t1, t2;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         plex_images(thumbs, n, UI_POSTER_W, UI_POSTER_H, files);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
         for (int i = 0; i < n; i++) got |= adopt_poster(thumbs[i], files[i], UI_POSTER_W, UI_POSTER_H);
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        cpu_boost(0);
+        plex_log("posters: %d fetched in %ld ms, decoded in %ld ms", n,
+                 (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
+                 (long)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_nsec - t1.tv_nsec) / 1000000));
         return got;
     }
     /* idle: warm the disk cache for the next page */
@@ -440,7 +480,10 @@ void ui_details_setup(struct ui_details *u) {
 }
 
 int ui_load_details_poster(struct ui_details *u) {
-    return load_poster(u->info.item.thumb, BIG_W, BIG_H);
+    cpu_boost(1);
+    int got = load_poster(u->info.item.thumb, BIG_W, BIG_H);
+    cpu_boost(0);
+    return got;
 }
 
 void ui_draw_details(struct osd *d, struct ui_details *u) {
