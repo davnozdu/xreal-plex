@@ -49,7 +49,7 @@ void ui_set_youtube(void) {
 #define BIG_H 600
 
 struct poster {
-    char thumb[96];
+    char thumb[288];
     int w, h, failed;
     unsigned stamp;
     uint16_t *px;

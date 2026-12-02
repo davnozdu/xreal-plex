@@ -852,20 +852,20 @@ static uint32_t fnv(const char *s, uint32_t h) {
 }
 
 void plex_image_path(const char *thumb, int w, int h, char *out, size_t out_size) {
-    char key[160];
+    char key[340];
     snprintf(key, sizeof(key), "%s@%dx%d", thumb, w, h);
     snprintf(out, out_size, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
 }
 
 int plex_image(const char *thumb, int w, int h, char *out, size_t out_size) {
     if (!thumb || !thumb[0]) return -1;
-    char key[160];
+    char key[340];
     snprintf(key, sizeof(key), "%s@%dx%d", thumb, w, h);
     mkdir(PLEX_CACHE, 0755);
     mkdir(PLEX_CACHE "/img", 0755);
     snprintf(out, out_size, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
     if (access(out, R_OK) == 0) return 0;
-    char enc[256], path[400];
+    char enc[700], path[800];
     if (yt_mode) {
         snprintf(path, sizeof(path), "%s&w=%d&h=%d", thumb, w, h);
     } else {
@@ -1157,7 +1157,7 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
     if (plex_connect() != 0) return -1;
     struct target t;
     if (parse_base(urls[current], &t) != 0 || t.tls) return -1;
-    struct job { int fd, state; char *buf; size_t used, cap; char req[700]; size_t sent, len; } jobs[MAXP];
+    struct job { int fd, state; char *buf; size_t used, cap; char req[1400]; size_t sent, len; } jobs[MAXP];
     int64_t deadline = now_ms() + 8000;
     int got = 0, active = 0;
     mkdir(PLEX_CACHE, 0755);
@@ -1166,12 +1166,12 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
         struct job *j = &jobs[i];
         memset(j, 0, sizeof(*j));
         j->fd = -1;
-        char key[160];
+        char key[340];
         snprintf(key, sizeof(key), "%s@%dx%d", thumbs[i], w, h);
         snprintf(files[i], 200, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
         if (!thumbs[i][0]) { files[i][0] = '\0'; continue; }
         if (access(files[i], R_OK) == 0) { got++; continue; }
-        char enc[256], target[400];
+        char enc[700], target[800];
         if (yt_mode) {
             snprintf(target, sizeof(target), "%s&w=%d&h=%d", thumbs[i], w, h);
         } else {

@@ -25,7 +25,7 @@ struct plex_item {
     char rating_key[16];
     char parent_key[16];   /* season of an episode */
     int index;
-    char thumb[96];        /* poster path on the server */
+    char thumb[288];       /* poster path on the server (YouTube's /thumb?u=... are long) */
     int64_t duration_ms, offset_ms;
     int year, rating10, viewed, leaves, viewed_leaves;
     char summary[160];     /* YouTube: published / views line */

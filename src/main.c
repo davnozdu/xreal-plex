@@ -196,6 +196,53 @@ static void stop_other_players(void) {
     for (int i = 0; i < n; i++) kill(pids[i], SIGKILL);
 }
 
+/* Pilot (the vendor UI) is not needed while the portal runs: it is stopped for the whole
+ * session, so it neither pops up on the buttons nor takes CPU, and continued on exit or
+ * on any fatal signal. */
+static pid_t pilot_pid;
+
+static pid_t find_pilot(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *e;
+    pid_t found = 0;
+    while (!found && (e = readdir(d))) {
+        pid_t pid = (pid_t)atoi(e->d_name);
+        if (pid <= 0) continue;
+        char path[64], comm[32] = "";
+        snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(comm, sizeof(comm), f) && !strcmp(comm, "pilot\n")) found = pid;
+        fclose(f);
+    }
+    closedir(d);
+    return found;
+}
+
+static void pilot_continue(void) {
+    if (pilot_pid > 0) kill(pilot_pid, SIGCONT);
+    pilot_pid = 0;
+}
+
+static void on_fatal(int sig) {
+    if (pilot_pid > 0) kill(pilot_pid, SIGCONT);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void pilot_pause(void) {
+    pilot_pid = find_pilot();
+    if (pilot_pid <= 0) return;
+    signal(SIGTERM, on_fatal);
+    signal(SIGINT, on_fatal);
+    signal(SIGSEGV, on_fatal);
+    signal(SIGABRT, on_fatal);
+    signal(SIGBUS, on_fatal);
+    kill(pilot_pid, SIGSTOP);
+    plex_log("pilot %d stopped", (int)pilot_pid);
+}
+
 /* one xreal_plex: a second start leaves at once */
 static int single_instance(void) {
     FILE *f = fopen(PID_FILE, "r");
@@ -705,8 +752,10 @@ int main(int argc, char **argv) {
     }
     last_key = now_ms();
     plex_log("start");
+    pilot_pause();
     browser();
     plex_log("exit");
+    pilot_continue();
     ui_posters_stop();
     unlink(PID_FILE);
     screen_close();
