@@ -143,7 +143,9 @@ static int next_event(int timeout_ms) {
         }
         if (wait < 0) wait = 0;
         struct pollfd p = {.fd = kfd, .events = POLLIN};
-        if (poll(&p, 1, wait) > 0) continue;   /* pump_keys() at the top reads it */
+        int ready = poll(&p, 1, wait);
+        if (ready > 0 && (p.revents & POLLIN)) continue;   /* pump_keys() at the top reads it */
+        if (ready > 0) usleep(50000);   /* POLLERR/HUP on event0: never spin on it */
         if (now_ms() >= until && !alt_taps) return EV_NONE;
     }
 }
