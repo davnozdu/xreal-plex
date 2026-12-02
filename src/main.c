@@ -434,7 +434,7 @@ start_player:
             if (st.phase == PHASE_ENDED) finished = 1;
             int64_t now = now_ms();
             int phase = st.phase == PHASE_PAUSED ? PHASE_PAUSED : PHASE_PLAYING;
-            if (!yt && pos > 0 && (now - last_report > 10000 || phase != last_phase)) {
+            if (pos > 0 && (now - last_report > 10000 || phase != last_phase)) {
                 plex_timeline(it->rating_key, phase == PHASE_PAUSED ? "paused" : "playing", pos, st.duration_ms, session);
                 last_report = now;
                 last_phase = phase;
@@ -446,9 +446,9 @@ start_player:
     if (st.duration_ms > 0 && st.position_ms > st.duration_ms - 30000) finished = 1;
     plex_log("player done: exit %d, position %lld / %lld%s", WIFEXITED(status) ? WEXITSTATUS(status) : -1,
              (long long)st.position_ms, (long long)st.duration_ms, finished ? ", finished" : "");
+    if (st.position_ms > 0 && !(finished && it->kind == PK_EPISODE))
+        plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
     if (!yt) {
-        if (st.position_ms > 0 && !(finished && it->kind == PK_EPISODE))
-            plex_timeline(it->rating_key, "stopped", st.position_ms, st.duration_ms, session);
         plex_stop(session);
         unlink(SESSION_FILE);
     }
