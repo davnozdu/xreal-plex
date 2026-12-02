@@ -149,9 +149,19 @@ static int next_event(int timeout_ms) {
 }
 
 static int screen_open(void) {
-    if (osd_open(&display, 1) != 0) return -1;
-    keys_grab(kfd);
-    return 0;
+    /* buttons first, then the layers; after a film the player may still be letting go */
+    for (int i = 0; i < 20; i++) {
+        if (keys_grab(kfd) == 0) break;
+        if (i == 19) { plex_log("buttons stay busy"); return -1; }
+        usleep(100000);
+    }
+    for (int i = 0; i < 10; i++) {
+        if (osd_open(&display, 1) == 0) return 0;
+        usleep(200000);
+    }
+    plex_log("display does not open");
+    keys_ungrab(kfd);
+    return -1;
 }
 
 static void screen_close(void) {
@@ -408,7 +418,7 @@ start_player:
         plex_stop(session);
         unlink(SESSION_FILE);
     }
-    screen_open();
+    if (screen_open() != 0) { quit_all = 1; return finished; }   /* no screen: leave cleanly */
     alt_down_at = mode_down_at = 0;   /* the player had the buttons: a release now has no press */
     alt_taps = 0;
     pending_count = 0;
