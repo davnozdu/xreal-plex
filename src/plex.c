@@ -1308,11 +1308,23 @@ int plex_yt_signin_poll(void) {
     return 0;
 }
 
-int plex_yt_play_url(const char *video_id, char *url, size_t size) {
-    char path[64], v[200];
+int plex_yt_play_url(const char *video_id, char *url, size_t size, char *audio, size_t audio_size) {
+    char path[64], v[200] = "", a[200] = "";
     snprintf(path, sizeof(path), "/play/%s", video_id);
-    if (yt_attr_get(path, "Play", "video", v, sizeof(v), 30000) != 0 || !v[0]) return -1;
+    struct http_reply r;
+    if (api_get(path, &r, 60000) != 0) return -1;
+    struct tag t;
+    for (const char *p = r.body; (p = next_tag(p, &t));)
+        if (!t.closing && !strcmp(t.name, "Play")) {
+            attr(&t, "video", v, sizeof(v));
+            attr(&t, "audio", a, sizeof(a));
+            break;
+        }
+    free(r.body);
+    if (!v[0]) return -1;
     snprintf(url, size, "%s%s", plex_server(), v);
+    if (a[0]) snprintf(audio, audio_size, "%s%s", plex_server(), a);
+    else if (audio_size) audio[0] = '\0';
     return 0;
 }
 

@@ -280,13 +280,13 @@ static void send_cmd(int fd, int op, int64_t value) {
 static int play(struct ui_details *u, int64_t start_ms) {
     const struct plex_item *it = &u->info.item;
     const struct plex_details *info = &u->info;
-    char session[33], url[3072];
+    char session[33], url[3072], audio_url[512] = "";
     plex_new_session(session);
     stop_other_players();
     ui_posters_stop();
     int yt = plex_is_youtube();
     if (yt) {
-        if (plex_yt_play_url(it->rating_key, url, sizeof(url)) != 0) {
+        if (plex_yt_play_url(it->rating_key, url, sizeof(url), audio_url, sizeof(audio_url)) != 0) {
             plex_log("youtube: no stream for %s", it->rating_key);
             return 0;
         }
@@ -336,6 +336,9 @@ start_player:
         snprintf(start, sizeof(start), "%lld", (long long)start_ms);
         snprintf(status, sizeof(status), "%d", st_fds[1]);
         snprintf(control, sizeof(control), "%d", ctl_fds[0]);
+        if (st_fds[1] >= 0 && ctl_fds[0] >= 0 && audio_url[0])   /* separate audio (YouTube via yt-dlp) */
+            execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, "--status-fd", status,
+                  "--control-fd", control, "--audio-url", audio_url, url, (char *)NULL);
         if (st_fds[1] >= 0 && ctl_fds[0] >= 0)
             execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, "--status-fd", status,
                   "--control-fd", control, url, (char *)NULL);

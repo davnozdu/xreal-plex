@@ -80,7 +80,7 @@ int plex_is_youtube(void);
 int plex_yt_signed_in(void);                     /* 1 yes, 0 no, -1 no answer */
 int plex_yt_signin_start(char *code, size_t size);
 int plex_yt_signin_poll(void);                   /* 1 done, 0 pending, -1 expired */
-int plex_yt_play_url(const char *video_id, char *url, size_t size);
+int plex_yt_play_url(const char *video_id, char *url, size_t size, char *audio, size_t audio_size);
 void plex_yt_details(const struct plex_item *it, struct plex_details *d);   /* SKIP_INTRO, AUTOPLAY from the conf (default 1) */
 /* poster as JPEG in the cache, path written to out; 0 = ok */
 void plex_image_path(const char *thumb, int w, int h, char *out, size_t out_size);
