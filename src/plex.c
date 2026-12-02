@@ -63,6 +63,9 @@ void plex_new_session(char out[33]);
 void plex_log(const char *fmt, ...) {
     FILE *f = fopen(PLEX_LOG, "a");
     if (!f) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);   /* same clock as the player's [t ...] marks */
+    fprintf(f, "[t %lld] ", (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
     va_list ap;
     va_start(ap, fmt);
     vfprintf(f, fmt, ap);
