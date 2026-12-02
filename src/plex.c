@@ -35,6 +35,7 @@
 static char token[64];
 static char client_id[48] = "xreal-glasses";
 static char urls[MAX_URLS][64];
+static int url_local[MAX_URLS];   /* YouTube: a home-network address (short connect timeout) */
 static int url_count;
 static int current = -1;
 static int bitrate = 8000;
@@ -183,6 +184,66 @@ static int parse_base(const char *base, struct target *t) {
     return 0;
 }
 
+/* A plain DNS A query over UDP: used when the system resolver fails (the phone's tethering
+ * DNS sometimes answers nothing while the internet itself works). */
+static int dns_query(const char *host, const char *server, struct in_addr *out) {
+    unsigned char q[300], a[512];
+    size_t hl = strlen(host);
+    if (hl == 0 || hl > 250) return -1;
+    memset(q, 0, 12);
+    q[0] = 0x5a; q[1] = 0x17;           /* id */
+    q[2] = 0x01;                        /* recursion desired */
+    q[5] = 1;                           /* one question */
+    size_t n = 12;
+    const char *p = host;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t len = dot ? (size_t)(dot - p) : strlen(p);
+        if (len == 0 || len > 63) return -1;
+        q[n++] = (unsigned char)len;
+        memcpy(q + n, p, len);
+        n += len;
+        p += len + (dot ? 1 : 0);
+    }
+    q[n++] = 0;
+    q[n++] = 0; q[n++] = 1;             /* A */
+    q[n++] = 0; q[n++] = 1;             /* IN */
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(53);
+    if (inet_pton(AF_INET, server, &sa.sin_addr) != 1) return -1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int got = -1;
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && send(fd, q, n, 0) == (ssize_t)n) {
+        struct pollfd pf = {.fd = fd, .events = POLLIN};
+        if (poll(&pf, 1, 2000) == 1) {
+            ssize_t r = recv(fd, a, sizeof(a), 0);
+            if (r > 12 && a[0] == 0x5a && a[1] == 0x17 && (a[3] & 0x0f) == 0) {
+                int answers = (a[6] << 8) | a[7];
+                size_t i = n;           /* the answer section follows our question */
+                while (answers-- > 0 && i + 12 <= (size_t)r) {
+                    if (a[i] & 0xc0) i += 2;
+                    else { while (i < (size_t)r && a[i]) i += a[i] + 1; i++; }
+                    if (i + 10 > (size_t)r) break;
+                    int type = (a[i] << 8) | a[i + 1];
+                    int rdlen = (a[i + 8] << 8) | a[i + 9];
+                    i += 10;
+                    if (type == 1 && rdlen == 4 && i + 4 <= (size_t)r) {
+                        memcpy(out, a + i, 4);
+                        got = 0;
+                        break;
+                    }
+                    i += (size_t)rdlen;
+                }
+            }
+        }
+    }
+    close(fd);
+    return got;
+}
+
 static int resolve(const struct target *t, struct sockaddr_in *out) {
     static char last_host[96];
     static struct in_addr last_addr;
@@ -196,11 +257,16 @@ static int resolve(const struct target *t, struct sockaddr_in *out) {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(t->host, NULL, &hints, &res) != 0 || !res) {
-        plex_log("dns: cannot resolve %s", t->host);
-        return -1;
+        if (dns_query(t->host, "8.8.8.8", &out->sin_addr) != 0 &&
+            dns_query(t->host, "1.1.1.1", &out->sin_addr) != 0) {
+            plex_log("dns: cannot resolve %s", t->host);
+            return -1;
+        }
+        plex_log("dns: %s resolved through a public DNS", t->host);
+    } else {
+        out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+        freeaddrinfo(res);
     }
-    out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-    freeaddrinfo(res);
     copy(last_host, sizeof(last_host), t->host);
     last_addr = out->sin_addr;
     return 0;
@@ -396,12 +462,15 @@ int plex_connect(void) {
     for (int i = 0; i < url_count; i++) {
         struct http_reply r;
         int64_t t0 = now_ms();
-        if (http_get(urls[i], yt_mode ? "/status" : "/identity", &r, 1500, 65536) == 0) {
+        /* a home address answers within a few ms or not at all; the internet one gets time */
+        int timeout = !yt_mode ? 1500 : url_local[i] ? 900 : 5000;
+        if (http_get(urls[i], yt_mode ? "/status" : "/identity", &r, timeout, 65536) == 0) {
             int status = r.status;
             free(r.body);
             plex_log("server %s: HTTP %d in %d ms", urls[i], status, (int)(now_ms() - t0));
             if (status == 200) {
                 current = i;
+                if (yt_mode) plex_log("youtube: %s", url_local[i] ? "at home, local network" : "away, through the internet");
                 return 0;
             }
         } else {
@@ -1257,12 +1326,32 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
 static int yt_init(void) {
     FILE *f = fopen(YT_CONF, "r");
     char line[256];
+    /* LOCAL= (home network) addresses are tried first, then INTERNET= ones; an old-style URL=
+     * counts as local when its host is a private address */
+    char remote[MAX_URLS][64];
+    int remote_count = 0;
     if (f) {
-        while (fgets(line, sizeof(line), f) && url_count < MAX_URLS) {
-            line[strcspn(line, "\r\n")] = '\0';
-            if (!strncmp(line, "URL=http://", 11)) copy(urls[url_count++], sizeof(urls[0]), line + 4);
+        while (fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n ")] = '\0';
+            char *eq = strchr(line, '=');
+            if (!eq || line[0] == '#' || strncmp(eq + 1, "http://", 7)) continue;
+            *eq = '\0';
+            const char *v = eq + 1, *h = v + 7;
+            int local;
+            if (!strcmp(line, "LOCAL")) local = 1;
+            else if (!strcmp(line, "INTERNET")) local = 0;
+            else if (!strcmp(line, "URL"))
+                local = !strncmp(h, "192.168.", 8) || !strncmp(h, "10.", 3) || !strncmp(h, "169.254.", 8) ||
+                        (!strncmp(h, "172.", 4) && atoi(h + 4) >= 16 && atoi(h + 4) <= 31);
+            else continue;
+            if (local && url_count < MAX_URLS) { url_local[url_count] = 1; copy(urls[url_count++], sizeof(urls[0]), v); }
+            else if (!local && remote_count < MAX_URLS) copy(remote[remote_count++], sizeof(remote[0]), v);
         }
         fclose(f);
+        for (int i = 0; i < remote_count && url_count < MAX_URLS; i++) {
+            url_local[url_count] = 0;
+            copy(urls[url_count++], sizeof(urls[0]), remote[i]);
+        }
     }
     if (!url_count && (f = fopen(PLEX_CONF, "r"))) {
         while (fgets(line, sizeof(line), f) && url_count < MAX_URLS) {
@@ -1273,11 +1362,14 @@ static int yt_init(void) {
             char *colon = strchr(host, ':');
             if (colon) *colon = '\0';
             if (!strncmp(host, "172.", 4)) continue;   /* container-internal */
+            url_local[url_count] = !strncmp(host, "192.168.", 8) || !strncmp(host, "10.", 3);
             snprintf(urls[url_count++], sizeof(urls[0]), "http://%s:27200", host);
         }
         fclose(f);
     }
-    plex_log("youtube: %d addresses", url_count);
+    int locals = 0;
+    for (int i = 0; i < url_count; i++) locals += url_local[i];
+    plex_log("youtube: %d home + %d internet addresses", locals, url_count - locals);
     return url_count ? 0 : -1;
 }
 
