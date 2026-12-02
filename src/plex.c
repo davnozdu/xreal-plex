@@ -156,6 +156,7 @@ struct http_reply {
 
 struct target {
     char host[96];
+    char path[96];   /* a base path in the server URL (xreal-youtube's /p/<password>) */
     int port, tls;
 };
 
@@ -170,26 +171,41 @@ static int parse_base(const char *base, struct target *t) {
     memcpy(t->host, h, hl);
     t->host[hl] = '\0';
     if (h[hl] == ':') t->port = atoi(h + hl + 1);
+    const char *slash = strchr(h + hl, '/');
+    if (slash) {
+        copy(t->path, sizeof(t->path), slash);
+        size_t n = strlen(t->path);
+        while (n && t->path[n - 1] == '/') t->path[--n] = '\0';
+    }
+    return 0;
+}
+
+static int resolve(const struct target *t, struct sockaddr_in *out) {
+    static char last_host[96];
+    static struct in_addr last_addr;
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons((uint16_t)t->port);
+    if (inet_pton(AF_INET, t->host, &out->sin_addr) == 1) return 0;
+    if (!strcmp(last_host, t->host)) { out->sin_addr = last_addr; return 0; }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(t->host, NULL, &hints, &res) != 0 || !res) {
+        plex_log("dns: cannot resolve %s", t->host);
+        return -1;
+    }
+    out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+    copy(last_host, sizeof(last_host), t->host);
+    last_addr = out->sin_addr;
     return 0;
 }
 
 static int connect_to(const struct target *t, int timeout_ms) {
     struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)t->port);
-    if (inet_pton(AF_INET, t->host, &addr.sin_addr) != 1) {
-        struct addrinfo hints, *res = NULL;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(t->host, NULL, &hints, &res) != 0 || !res) {
-            plex_log("dns: cannot resolve %s", t->host);
-            return -1;
-        }
-        addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-        freeaddrinfo(res);
-    }
+    if (resolve(t, &addr) != 0) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
@@ -316,12 +332,12 @@ static int http_do(const char *method, const char *base, const char *path, const
 
     static char req[4608];
     int n = snprintf(req, sizeof(req),
-                     "%s %s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
+                     "%s %s%s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
                      "X-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nX-Plex-Product: XREAL Glasses\r\n"
                      "X-Plex-Version: 0.2\r\nX-Plex-Platform: Generic\r\nX-Plex-Device: XREAL One Pro\r\n"
                      "X-Plex-Device-Name: XREAL One Pro\r\nAccept-Language: ru\r\nContent-Length: 0\r\n"
                      "Connection: close\r\n\r\n",
-                     method, path, t.host, accept ? accept : "application/xml", token, client_id);
+                     method, t.path, path, t.host, accept ? accept : "application/xml", token, client_id);
     if (n <= 0 || n >= (int)sizeof(req) || conn_write(c, req, (size_t)n) != 0) {
         if (c->tls) plex_log("tls: %s handshake/send failed, error %d", t.host, br_ssl_engine_last_error(&c->sc.eng));
         close(c->fd);
@@ -746,8 +762,9 @@ int plex_details(const char *rating_key, struct plex_details *d) {
     d->intro_start = d->intro_end = d->credits_start = -1;
     struct http_reply r;
     if (api_get(path, &r, 8000) != 0) return -1;
-    int depth = 0, found = 0, genres = 0, in_media = 0;
+    int depth = 0, found = 0, genres = 0, in_media = 0, parts = 0;
     char genre_line[96] = "", media[48] = "";
+    d->audio_sel = d->sub_sel = -1;
     struct tag t;
     for (const char *p = r.body; (p = next_tag(p, &t));) {
         if (t.closing) { depth--; continue; }
@@ -767,6 +784,36 @@ int plex_details(const char *rating_key, struct plex_details *d) {
             if (d->item.year) { snprintf(v, sizeof(v), "%d", d->item.year); join(d->info, sizeof(d->info), "", v); }
             if (d->item.duration_ms > 0) { format_duration(v, sizeof(v), d->item.duration_ms); join(d->info, sizeof(d->info), "", v); }
             if (d->item.rating10) { snprintf(v, sizeof(v), "%d.%d", d->item.rating10 / 10, d->item.rating10 % 10); join(d->info, sizeof(d->info), "", v); }
+        } else if (found && depth == 3 && !strcmp(t.name, "Part") && in_media == 1 && !parts++) {
+            attr(&t, "id", d->part_id, sizeof(d->part_id));
+        } else if (found && depth == 4 && !strcmp(t.name, "Stream") && parts == 1) {
+            long type = attr_long(&t, "streamType");
+            struct plex_stream *s = NULL;
+            int selected = attr_long(&t, "selected") == 1;
+            if (type == 2 && d->audio_count < 16) {
+                s = &d->audio[d->audio_count];
+                if (selected || d->audio_sel < 0) d->audio_sel = selected ? d->audio_count : d->audio_sel;
+                d->audio_count++;
+            } else if (type == 3 && d->sub_count < 24) {
+                s = &d->subs[d->sub_count];
+                if (selected) d->sub_sel = d->sub_count;
+                d->sub_count++;
+            }
+            if (s) {
+                char title[64], lang[40], codec[16], ch[8];
+                attr(&t, "id", s->id, sizeof(s->id));
+                attr(&t, "title", title, sizeof(title));
+                attr(&t, "language", lang, sizeof(lang));
+                attr(&t, "codec", codec, sizeof(codec));
+                attr(&t, "channels", ch, sizeof(ch));
+                for (char *q = codec; *q; q++) if (*q >= 'a' && *q <= 'z') *q = (char)(*q - 32);
+                if (title[0] && lang[0]) snprintf(s->label, sizeof(s->label), "%s %s", lang, title);
+                else snprintf(s->label, sizeof(s->label), "%s", title[0] ? title : lang[0] ? lang : "Track");
+                if (type == 2 && codec[0]) {
+                    size_t n = strlen(s->label);
+                    snprintf(s->label + n, sizeof(s->label) - n, " %s%s%s", codec, ch[0] ? " " : "", ch[0] ? (ch[0] == '2' && !ch[1] ? "2.0" : ch[0] == '6' ? "5.1" : ch[0] == '1' && !ch[1] ? "mono" : ch) : "");
+                }
+            }
         } else if (found && depth == 2 && !strcmp(t.name, "Marker")) {
             char type[16];
             attr(&t, "type", type, sizeof(type));
@@ -786,11 +833,14 @@ int plex_details(const char *rating_key, struct plex_details *d) {
             for (char *c = codec; *c; c++) if (*c >= 'a' && *c <= 'z') *c = (char)(*c - 32);
             snprintf(media, sizeof(media), "%s%s %s", res, (res[0] >= '0' && res[0] <= '9') ? "p" : "", codec);
             in_media = 1;
+        } else if (found && depth == 2 && !strcmp(t.name, "Media")) {
+            in_media++;   /* other versions of the file: their parts are not used */
         }
         if (!t.self_closing) depth++;
     }
     free(r.body);
     if (!found) return -1;
+    if (d->audio_sel < 0 && d->audio_count) d->audio_sel = 0;
     join(d->info, sizeof(d->info), "", genre_line);
     join(d->info, sizeof(d->info), "", media);
     return 0;
@@ -1129,14 +1179,11 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
             snprintf(target, sizeof(target), "/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=%s", w, h, enc);
         }
         j->len = (size_t)snprintf(j->req, sizeof(j->req),
-                                  "GET %s HTTP/1.1\r\n"
+                                  "GET %s%s HTTP/1.1\r\n"
                                   "Host: %s:%d\r\nX-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nConnection: close\r\n\r\n",
-                                  target, t.host, t.port, token, client_id);
+                                  t.path, target, t.host, t.port, token, client_id);
         struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons((uint16_t)t.port);
-        inet_pton(AF_INET, t.host, &addr.sin_addr);
+        if (resolve(&t, &addr) != 0) continue;
         j->fd = socket(AF_INET, SOCK_STREAM, 0);
         if (j->fd < 0) continue;
         fcntl(j->fd, F_SETFL, fcntl(j->fd, F_GETFL, 0) | O_NONBLOCK);
@@ -1276,4 +1323,33 @@ void plex_yt_details(const struct plex_item *it, struct plex_details *d) {
     copy(d->heading, sizeof(d->heading), it->title);
     copy(d->info, sizeof(d->info), it->sub);
     copy(d->summary, sizeof(d->summary), it->summary);
+}
+
+static int put_part(const char *part, const char *query) {
+    if (!part[0] || plex_connect() != 0) return -1;
+    char path[160];
+    snprintf(path, sizeof(path), "/library/parts/%s?%s&allParts=1", part, query);
+    struct http_reply r;
+    if (http_do("PUT", urls[current], path, NULL, &r, 6000, 65536) != 0) return -1;
+    int ok = r.status == 200 ? 0 : -1;
+    plex_log("PUT %s -> %d", path, r.status);
+    free(r.body);
+    return ok;
+}
+
+int plex_select_audio(struct plex_details *d, int index) {
+    if (index < 0 || index >= d->audio_count) return -1;
+    char q[48];
+    snprintf(q, sizeof(q), "audioStreamID=%s", d->audio[index].id);
+    if (put_part(d->part_id, q) != 0) return -1;
+    d->audio_sel = index;
+    return 0;
+}
+
+int plex_select_subtitle(struct plex_details *d, int index) {
+    char q[48];
+    snprintf(q, sizeof(q), "subtitleStreamID=%s", index >= 0 && index < d->sub_count ? d->subs[index].id : "0");
+    if (put_part(d->part_id, q) != 0) return -1;
+    d->sub_sel = index >= 0 && index < d->sub_count ? index : -1;
+    return 0;
 }

@@ -45,7 +45,7 @@ int ui_load_posters(struct ui_state *s, int (*stop)(void));
 struct ui_details {
     struct plex_details info;
     int button, buttons;
-    char labels[4][32];
+    char labels[7][64];
 };
 void ui_details_setup(struct ui_details *u);
 void ui_draw_details(struct osd *d, struct ui_details *u);

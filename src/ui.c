@@ -519,6 +519,10 @@ void ui_details_setup(struct ui_details *u) {
     } else {
         snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "PLAY");
     }
+    if (u->info.audio_count > 1)
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "AUDIO: %.40s", u->info.audio[u->info.audio_sel < 0 ? 0 : u->info.audio_sel].label);
+    if (u->info.sub_count > 0)
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "SUBS: %.40s", u->info.sub_sel >= 0 ? u->info.subs[u->info.sub_sel].label : "Off");
     if (it->kind == PK_EPISODE && it->parent_key[0]) snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "EPISODES");
     snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "BACK");
     if (u->button >= u->buttons) u->button = 0;
@@ -552,9 +556,16 @@ void ui_draw_details(struct osd *d, struct ui_details *u) {
     y += 16;
     text_wrap(d, x, y, u->info.summary, 1, 100, 14);
 
-    int bx = x, by = py + BIG_H - 64;
+    int rows = 1, rx = x;
     for (int i = 0; i < u->buttons; i++) {
-        int w = (int)strlen(u->labels[i]) * 16 + 48;
+        int w = utf8_len(u->labels[i]) * 16 + 48;
+        if (rx + w > d->width - 60 && rx > x) { rows++; rx = x; }
+        rx += w + 24;
+    }
+    int bx = x, by = py + BIG_H - 64 - (rows - 1) * 84;
+    for (int i = 0; i < u->buttons; i++) {
+        int w = utf8_len(u->labels[i]) * 16 + 48;
+        if (bx + w > d->width - 60 && bx > x) { bx = x; by += 84; }
         int sel = i == u->button;
         osd_box(d, bx, by, w, 64, sel ? 235 : 44, sel ? 160 : 46, sel ? 0 : 56);
         osd_text(d, bx + 24, by + 16, u->labels[i], 2, 30);

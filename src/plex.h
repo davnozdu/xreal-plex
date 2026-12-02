@@ -44,6 +44,10 @@ struct plex_details {
     char info[160];        /* year · duration · rating · genres */
     char summary[2400];
     int64_t intro_start, intro_end, credits_start;   /* markers, -1 when absent */
+    /* the file's audio and subtitle tracks (first part); *_sel = index, -1 = none/off */
+    char part_id[16];
+    struct plex_stream { char id[12]; char label[56]; } audio[16], subs[24];
+    int audio_count, sub_count, audio_sel, sub_sel;
 };
 
 struct plex_tab {
@@ -62,6 +66,9 @@ void plex_list_reset(struct plex_list *l, const char *path);
 void plex_list_free(struct plex_list *l);
 int plex_details(const char *rating_key, struct plex_details *d);
 /* next episode in the same season (or the first of the next season); 0 = found */
+/* makes Plex use another audio track / subtitle (-1 = off) for this file; 0 = ok */
+int plex_select_audio(struct plex_details *d, int index);
+int plex_select_subtitle(struct plex_details *d, int index);
 int plex_next_episode(const struct plex_item *episode, char *rating_key, size_t size);
 /* fetches several posters at once into the cache; files[i][0] == 0 when one failed */
 int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[200]);

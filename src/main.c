@@ -269,7 +269,10 @@ start_player:
     if (ctl_fds[0] >= 0) fcntl(ctl_fds[0], F_SETFL, fcntl(ctl_fds[0], F_GETFL, 0) | O_NONBLOCK);
     pid_t pid = fork();
     if (pid == 0) {
-        int log = open(PLAYER_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        /* the last runs stay readable: start over only past 1 MB */
+        int log = open(PLAYER_LOG, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (log >= 0 && lseek(log, 0, SEEK_END) > (1 << 20)) (void)!ftruncate(log, 0);
+        if (log >= 0) dprintf(log, "\n===== %s %s\n", it->rating_key, url);
         if (log >= 0) { dup2(log, 1); dup2(log, 2); }
         if (st_fds[0] >= 0) close(st_fds[0]);
         if (ctl_fds[1] >= 0) close(ctl_fds[1]);
@@ -388,6 +391,23 @@ static int details_screen(const struct plex_item *it) {
             const char *label = u->labels[u->button];
             if (!strcmp(label, "BACK")) return played;
             if (!strcmp(label, "EPISODES")) return 2;
+            if (!strncmp(label, "AUDIO:", 6)) {
+                plex_select_audio(&u->info, (u->info.audio_sel + 1) % u->info.audio_count);
+                int keep = u->button;
+                ui_details_setup(u);
+                u->button = keep;
+                dirty = 1;
+                continue;
+            }
+            if (!strncmp(label, "SUBS:", 5)) {
+                int next = u->info.sub_sel + 1;            /* Off -> 1st -> ... -> last -> Off */
+                plex_select_subtitle(&u->info, next >= u->info.sub_count ? -1 : next);
+                int keep = u->button;
+                ui_details_setup(u);
+                u->button = keep;
+                dirty = 1;
+                continue;
+            }
             int64_t start = !strncmp(label, "RESUME", 6) ? u->info.item.offset_ms : 0;
             for (;;) {
                 int finished = play(u, start);
