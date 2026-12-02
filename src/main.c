@@ -277,6 +277,30 @@ static int single_instance(void) {
     return 1;
 }
 
+/* YouTube and Plex are this same program in two modes: starting one closes the other (and its
+ * player) completely, so two portals never hold the screen, the buttons, MMZ and Pilot's state. */
+static void close_other_mode(void) {
+    const char *other_file = strcmp(pid_file, "/tmp/xreal_youtube.pid") ? "/tmp/xreal_youtube.pid"
+                                                                         : "/tmp/xreal_plex.pid";
+    FILE *f = fopen(other_file, "r");
+    if (!f) return;
+    int other = 0;
+    int ok = fscanf(f, "%d", &other) == 1;
+    fclose(f);
+    if (!ok || other <= 0 || other == getpid() || kill(other, 0) != 0) return;
+    char path[64], comm[64] = "";
+    snprintf(path, sizeof(path), "/proc/%d/comm", other);
+    FILE *c = fopen(path, "r");
+    int same = c && fgets(comm, sizeof(comm), c) && !strncmp(comm, "xreal_plex", 10);
+    if (c) fclose(c);
+    if (!same) return;
+    plex_log("closing the other portal (pid %d)", other);
+    kill(other, SIGTERM);
+    for (int i = 0; i < 40 && kill(other, 0) == 0; i++) usleep(100000);
+    if (kill(other, 0) == 0) { kill(other, SIGKILL); usleep(300000); }
+    stop_other_players();   /* a film it had started */
+}
+
 struct player_command {
     int64_t value;
     int32_t operation, reserved;
@@ -764,6 +788,7 @@ int main(int argc, char **argv) {
         puts("xreal_plex: already running");
         return 0;
     }
+    close_other_mode();
     kfd = keys_open();
     if (kfd < 0) {
         puts("xreal_plex: cannot open the buttons");
