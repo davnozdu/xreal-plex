@@ -76,6 +76,7 @@ int plex_option(const char *name);
 
 /* YouTube mode: the same client against the xreal-youtube service (port 27200) */
 void plex_set_youtube(int on);
+void plex_set_low_memory(int on);   /* 720p streams (DP input keeps video memory busy) */
 int plex_is_youtube(void);
 int plex_yt_signed_in(void);                     /* 1 yes, 0 no, -1 no answer */
 int plex_yt_signin_start(char *code, size_t size);

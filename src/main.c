@@ -292,6 +292,14 @@ static int play(struct ui_details *u, int64_t start_ms) {
     const struct plex_details *info = &u->info;
     char session[33], url[3072], audio_url[512] = "";
     plex_new_session(session);
+    /* a DP picture coming in keeps pool 6 busy (pilot-off.sh leaves it then): 720p fits */
+    {
+        int fps = 0;
+        FILE *df = fopen("/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps", "r");
+        if (df) { if (fscanf(df, "%d", &fps) != 1) fps = 0; fclose(df); }
+        plex_set_low_memory(fps > 0);
+        if (fps > 0) plex_log("DP input at %d fps: 720p", fps);
+    }
     stop_other_players();
     ui_posters_stop();
     int yt = plex_is_youtube();

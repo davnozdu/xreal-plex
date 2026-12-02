@@ -41,6 +41,9 @@ static int bitrate = 8000;
 static char resolution[16] = "1920x1080";
 static int skip_intro = 1, autoplay = 1;
 static int yt_mode;
+static int low_memory;   /* DP input on: video memory is short, ask for 720p */
+
+void plex_set_low_memory(int on) { low_memory = on; }
 #define YT_CONF "/usrdata/opt/var/youtube.conf"
 
 void plex_set_youtube(int on) { yt_mode = on; }
@@ -947,7 +950,7 @@ static void stream_query(char *out, size_t size, const char *rating_key, const c
              "&session=%s&X-Plex-Session-Identifier=%s&X-Plex-Client-Identifier=%s"
              "&X-Plex-Product=XREAL%%20Glasses&X-Plex-Platform=Generic&X-Plex-Device=XREAL%%20One%%20Pro"
              "&X-Plex-Client-Profile-Extra=%s&X-Plex-Token=%s",
-             enc_path, bitrate, resolution,
+             enc_path, low_memory && bitrate > 4000 ? 4000 : bitrate, low_memory ? "1280x720" : resolution,
              (!strncmp(plex_server(), "http://192.168.", 15) || !strncmp(plex_server(), "http://10.", 10)) ? "lan" : "wan",
              session, session, client_id, profile, token);
 }
@@ -1310,7 +1313,7 @@ int plex_yt_signin_poll(void) {
 
 int plex_yt_play_url(const char *video_id, char *url, size_t size, char *audio, size_t audio_size) {
     char path[64], v[200] = "", a[200] = "";
-    snprintf(path, sizeof(path), "/play/%s", video_id);
+    snprintf(path, sizeof(path), "/play/%s%s", video_id, low_memory ? "?max=720" : "");
     struct http_reply r;
     if (api_get(path, &r, 60000) != 0) return -1;
     struct tag t;
