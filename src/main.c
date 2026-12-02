@@ -276,6 +276,14 @@ start_player:
         if (log >= 0) { dup2(log, 1); dup2(log, 2); }
         if (st_fds[0] >= 0) close(st_fds[0]);
         if (ctl_fds[1] >= 0) close(ctl_fds[1]);
+        /* 1080p does not fit in the MMZ left while Pilot keeps its large VB pools: release
+         * them first, as the launcher does for phone streams (pilot-off.sh, once per boot) */
+        pid_t helper = fork();
+        if (helper == 0) {
+            execl("/bin/sh", "sh", "/usrdata/opt/bin/pilot-off.sh", (char *)NULL);
+            _exit(127);
+        }
+        if (helper > 0) (void)waitpid(helper, NULL, 0);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
         char start[24], status[16], control[16];
         snprintf(start, sizeof(start), "%lld", (long long)start_ms);
