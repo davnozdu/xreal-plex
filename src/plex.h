@@ -91,6 +91,7 @@ int plex_prepare_stream(const char *rating_key, const char *session);
 void plex_stream_url(char *out, size_t size, const char *rating_key, const char *session);
 void plex_timeline(const char *rating_key, const char *state, int64_t time_ms, int64_t duration_ms,
                    const char *session);
+void plex_scrobble(const char *rating_key);
 void plex_stop(const char *session);
 void plex_new_session(char out[33]);
 void plex_log(const char *fmt, ...);

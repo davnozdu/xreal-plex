@@ -1041,6 +1041,16 @@ void plex_timeline(const char *rating_key, const char *state, int64_t time_ms, i
     }
 }
 
+void plex_scrobble(const char *rating_key) {
+    char path[160];
+    snprintf(path, sizeof(path), "/:/scrobble?identifier=com.plexapp.plugins.library&key=%s", rating_key);
+    struct http_reply r;
+    if (api_get(path, &r, 3000) == 0) {
+        plex_log("scrobble %s -> %d", rating_key, r.status);
+        free(r.body);
+    }
+}
+
 void plex_stop(const char *session) {
     char path[160];
     snprintf(path, sizeof(path), "/video/:/transcode/universal/stop?session=%s", session);
