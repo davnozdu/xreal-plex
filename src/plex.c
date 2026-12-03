@@ -748,7 +748,7 @@ int plex_tabs(struct plex_tab *tabs, int max) {
         }
         free(r.body);
         if (n < max) {
-            copy(tabs[n].title, sizeof(tabs[n].title), "Поиск");
+            copy(tabs[n].title, sizeof(tabs[n].title), "Search");
             copy(tabs[n].path, sizeof(tabs[n].path), "@search");
             n++;
         }
@@ -782,7 +782,7 @@ int plex_tabs(struct plex_tab *tabs, int max) {
         n++;
     }
     if (n < max) {
-        copy(tabs[n].title, sizeof(tabs[n].title), "Поиск");
+        copy(tabs[n].title, sizeof(tabs[n].title), "Search");
         copy(tabs[n].path, sizeof(tabs[n].path), "@search");
         n++;
     }

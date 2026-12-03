@@ -739,7 +739,7 @@ connected:
                     s.depth = 0;
                     s.tab = tab;
                     s.levels[0].cursor = 0;
-                    s.message = "Нажмите ALT или центр, чтобы открыть клавиатуру";
+                    s.message = "Press ALT or center to open keyboard";
                 } else {
                     /* ui_switch_tab keeps the page of s.tab, so s.tab must still be the old tab */
                     int old = s.tab;
@@ -759,7 +759,7 @@ connected:
                 if (kbd_run(&display, kfd, last_query, sizeof(last_query)) && last_query[0]) {
                     char spath[220];
                     plex_search_path(last_query, spath, sizeof(spath));
-                    s.message = "Поиск...";
+                    s.message = "Searching...";
                     ui_draw_browser(&display, &s);
                     osd_present(&display);
                     s.depth = 0;
@@ -768,9 +768,9 @@ connected:
                     s.levels[0].cursor = 0;
                     int got = plex_list_more(&s.levels[0].list, UI_PER_PAGE);
                     if (got < 0) {
-                        s.message = "Ошибка поиска";
+                        s.message = "Search error";
                     } else if (s.levels[0].list.count == 0) {
-                        s.message = "Ничего не найдено";
+                        s.message = "Nothing found";
                     } else {
                         s.message = NULL;
                         s.focus = FOCUS_GRID;

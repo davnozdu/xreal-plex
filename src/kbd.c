@@ -7,11 +7,14 @@
 #include "kbd.h"
 #include "keys.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -95,11 +98,46 @@ static void imu_on_batch(const void *data, int len) {
     }
 }
 
+/* Returns pilot pid if found; sets *stopped = 1 if pilot is in 'T' (SIGSTOP). */
+static pid_t find_pilot_state(int *stopped) {
+    *stopped = 0;
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *e;
+    pid_t found = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        char path[64], comm[32] = "";
+        snprintf(path, sizeof(path), "/proc/%.20s/comm", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        int match = fgets(comm, sizeof(comm), f) && strcmp(comm, "pilot\n") == 0;
+        fclose(f);
+        if (!match) continue;
+        found = (pid_t)strtol(e->d_name, NULL, 10);
+        snprintf(path, sizeof(path), "/proc/%.20s/stat", e->d_name);
+        f = fopen(path, "r");
+        if (f) {
+            char statline[256] = "";
+            if (fgets(statline, sizeof(statline), f)) {
+                char *rp = strrchr(statline, ')');
+                if (rp && rp[1] == ' ' && (rp[2] == 'T' || rp[2] == 't' || rp[2] == 'Z'))
+                    *stopped = 1;
+            }
+            fclose(f);
+        }
+        break;
+    }
+    closedir(d);
+    return found;
+}
+
 struct imu_handle {
     void *lib;
     int (*set_cb_eis)(void (*)(const void *, int));
     int (*set_cb)(void (*)(const void *, int));
     int (*stop)(void);
+    pid_t resumed_pilot;
     int active;
 };
 
@@ -110,20 +148,37 @@ static void imu_open(struct imu_handle *h) {
     g_rate_y = g_rate_p = g_bias_y = g_bias_p = g_prev_y = g_prev_p = 0.0;
     g_still = g_bias_updates = 0;
 
+    /* libimu.so uses Binder IPC to pilot: if pilot is SIGSTOP'd by xreal_plex,
+     * NRImuStart() would block forever unless we resume pilot first. */
+    int pilot_stopped = 0;
+    pid_t pilot_pid = find_pilot_state(&pilot_stopped);
+    if (pilot_pid <= 0) return;
+    if (pilot_stopped) {
+        if (kill(pilot_pid, SIGCONT) != 0) return;
+        h->resumed_pilot = pilot_pid;
+        usleep(80000);
+    }
+
     h->lib = dlopen("/lib/libimu.so", RTLD_LAZY);
-    if (!h->lib) return;
+    if (!h->lib) {
+        if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
+        h->resumed_pilot = 0;
+        return;
+    }
     h->set_cb_eis = dlsym(h->lib, "NRImuSetCallback_EIS");
     h->set_cb = dlsym(h->lib, "NRImuSetCallback");
     int (*start)(void) = dlsym(h->lib, "NRImuStart");
     h->stop = dlsym(h->lib, "NRImuStop");
     if ((!h->set_cb_eis && !h->set_cb) || !start || !h->stop) {
         dlclose(h->lib);
-        h->lib = NULL;
+        if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
+        memset(h, 0, sizeof(*h));
         return;
     }
     if (start() != 0) {
         dlclose(h->lib);
-        h->lib = NULL;
+        if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
+        memset(h, 0, sizeof(*h));
         return;
     }
     if (h->set_cb_eis) h->set_cb_eis(imu_on_batch);
@@ -137,6 +192,7 @@ static void imu_close(struct imu_handle *h) {
     if (h->set_cb) h->set_cb(NULL);
     if (h->stop) h->stop();
     if (h->lib) dlclose(h->lib);
+    if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
     memset(h, 0, sizeof(*h));
 }
 
@@ -221,14 +277,14 @@ static int build_keys(int layout, int mouse_on, struct kbd_key *keys, int max_ke
     const char *const *rows[3];
     const char *lang_label;
     if (layout == 0) {
-        rows[0] = RU_R0; rows[1] = RU_R1; rows[2] = RU_R2;
-        lang_label = "EN";
-    } else if (layout == 1) {
         rows[0] = EN_R0; rows[1] = EN_R1; rows[2] = EN_R2;
+        lang_label = "RU";
+    } else if (layout == 1) {
+        rows[0] = RU_R0; rows[1] = RU_R1; rows[2] = RU_R2;
         lang_label = "123";
     } else {
         rows[0] = NUM_R0; rows[1] = NUM_R1; rows[2] = NUM_R2;
-        lang_label = "RU";
+        lang_label = "EN";
     }
 
     int n = 0;
@@ -255,13 +311,13 @@ static int build_keys(int layout, int mouse_on, struct kbd_key *keys, int max_ke
 
     /* Bottom action row */
     struct { const char *lbl; int w; int act; } acts[] = {
-        { lang_label,                         120, ACT_LANG },
-        { mouse_on ? "Мышь:ВКЛ" : "Мышь:ВЫК", 240, ACT_MOUSE },
-        { "Пробел",                           280, ACT_SPACE },
-        { "Удалить",                          200, ACT_BACKSPACE },
-        { "Очист.",                           180, ACT_CLEAR },
-        { "Найти",                            220, ACT_SEARCH },
-        { "Отмена",                           190, ACT_CANCEL },
+        { lang_label,                           120, ACT_LANG },
+        { mouse_on ? "Mouse:ON" : "Mouse:OFF",  240, ACT_MOUSE },
+        { "Space",                              280, ACT_SPACE },
+        { "Del",                                180, ACT_BACKSPACE },
+        { "Clear",                              180, ACT_CLEAR },
+        { "Search",                             240, ACT_SEARCH },
+        { "Cancel",                             190, ACT_CANCEL },
     };
     int acnt = (int)(sizeof(acts) / sizeof(acts[0]));
     int total_w = (acnt - 1) * gap;
@@ -292,9 +348,9 @@ static void draw_kbd(struct osd *d, const char *text, const struct kbd_key *keys
     osd_box(d, 0, 0, OSD_WIDTH, OSD_HEIGHT, 12, 15, 22);
 
     /* Title */
-    const char *lname = layout == 0 ? "RU" : layout == 1 ? "EN" : "123";
+    const char *lname = layout == 0 ? "EN" : layout == 1 ? "RU" : "123";
     char hdr[96];
-    snprintf(hdr, sizeof(hdr), "Поиск  [%s]  %s", lname, aim_mode ? "· AirMouse" : "· Кнопки");
+    snprintf(hdr, sizeof(hdr), "Search  [%s]  %s", lname, aim_mode ? "· AirMouse" : "· Buttons");
     osd_text(d, 160, 82, hdr, 3, 48);
 
     /* Input box */
@@ -330,7 +386,7 @@ static void draw_kbd(struct osd *d, const char *text, const struct kbd_key *keys
     }
 
     /* Footer hint */
-    osd_text(d, 160, 950, "Головой (AirMouse) или +/-: выбор   ALT / Центр: ввод   ALT x2: назад", 2, 90);
+    osd_text(d, 160, 950, "Head (AirMouse) or +/-: move   ALT / Center: press   ALT x2: cancel", 2, 90);
 
     /* AirMouse crosshair cursor */
     if (aim_mode) {
