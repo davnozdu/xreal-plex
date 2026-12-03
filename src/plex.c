@@ -1014,6 +1014,10 @@ static void stream_query(char *out, size_t size, const char *rating_key, const c
 
 /* Plex wants a decision call for the session before start.m3u8 (400 otherwise) */
 int plex_prepare_stream(const char *rating_key, const char *session) {
+    /* xtorr отдаёт готовый поток: метаданные уже содержат абсолютный адрес Part,
+     * решение для сессии не нужно и стоило бы лишнего запроса */
+    if ((rating_key[0] == 'x' || rating_key[0] == 'h') && rating_key[1] >= '0' && rating_key[1] <= '9')
+        return 0;
     char *path = malloc(3200);
     if (!path) return -1;
     memcpy(path, "/video/:/transcode/universal/decision?", 39);
@@ -1032,6 +1036,28 @@ int plex_prepare_stream(const char *rating_key, const char *session) {
 }
 
 void plex_stream_url(char *out, size_t size, const char *rating_key, const char *session) {
+    /* ключи xtorr (x7, h2) — у них в метаданных готовый поток, а не HLS-сессия */
+    if ((rating_key[0] == 'x' || rating_key[0] == 'h') && rating_key[1] >= '0' && rating_key[1] <= '9') {
+        char path[160];
+        snprintf(path, sizeof path, "/library/metadata/%s", rating_key);
+        struct http_reply r;
+        if (api_get(path, &r, 8000) == 0) {
+            struct tag t;
+            for (const char *p = r.body; (p = next_tag(p, &t));) {
+                if (t.closing || strcmp(t.name, "Part")) continue;
+                char key[512] = "";
+                attr(&t, "key", key, sizeof key);
+                if (!strncmp(key, "http://", 7)) {
+                    snprintf(out, size, "%s", key);
+                    free(r.body);
+                    plex_log("прямой поток %s -> %s", rating_key, out);
+                    return;
+                }
+            }
+            free(r.body);
+        }
+        plex_log("прямой поток %s: адреса нет, падаю на HLS", rating_key);
+    }
     int n = snprintf(out, size, "%s/video/:/transcode/universal/start.m3u8?", plex_server());
     if (n > 0 && (size_t)n < size) stream_query(out + n, size - (size_t)n, rating_key, session);
 }
