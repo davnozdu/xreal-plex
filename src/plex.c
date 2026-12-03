@@ -34,21 +34,25 @@
 
 static char token[64];
 static char client_id[48] = "xreal-glasses";
-static char urls[MAX_URLS][64];
-static int url_local[MAX_URLS];   /* YouTube: a home-network address (short connect timeout) */
+static char urls[MAX_URLS][128];
+static int url_local[MAX_URLS];   /* YouTube/Torsher: a home-network address (short connect timeout) */
 static int url_count;
 static int current = -1;
 static int bitrate = 8000;
 static char resolution[16] = "1920x1080";
 static int skip_intro = 1, autoplay = 1;
 static int yt_mode;
+static int torsher_mode;
 static int low_memory;   /* DP input on: video memory is short, ask for 720p */
 
 void plex_set_low_memory(int on) { low_memory = on; }
 #define YT_CONF "/usrdata/opt/var/youtube.conf"
+#define TORSHER_CONF "/usrdata/opt/var/torsher.conf"
 
 void plex_set_youtube(int on) { yt_mode = on; }
+void plex_set_torsher(int on) { torsher_mode = on; }
 int plex_is_youtube(void) { return yt_mode; }
+int plex_is_torsher(void) { return torsher_mode; }
 
 int plex_option(const char *name) {
     if (!strcmp(name, "SKIP_INTRO")) return skip_intro;
@@ -91,12 +95,14 @@ static void copy(char *dst, size_t size, const char *src) {
 /* ------------------------------------------------------------------ config */
 
 static int yt_init(void);
+static int torsher_init(void);
 
 int plex_init(void) {
     token[0] = '\0';
     url_count = 0;
     current = -1;
     if (yt_mode) return yt_init();
+    if (torsher_mode) return torsher_init();
     FILE *f = fopen(PLEX_CONF, "r");
     if (!f) return -1;
     char line[256];
@@ -466,14 +472,16 @@ int plex_connect(void) {
         struct http_reply r;
         int64_t t0 = now_ms();
         /* a home address answers within a few ms or not at all; the internet one gets time */
-        int timeout = !yt_mode ? 1500 : url_local[i] ? 900 : 5000;
-        if (http_get(urls[i], yt_mode ? "/status" : "/identity", &r, timeout, 65536) == 0) {
+        int bridge = yt_mode || torsher_mode;
+        int timeout = !bridge ? 1500 : url_local[i] ? 900 : 5000;
+        if (http_get(urls[i], bridge ? "/status" : "/identity", &r, timeout, 65536) == 0) {
             int status = r.status;
             free(r.body);
             plex_log("server %s: HTTP %d in %d ms", urls[i], status, (int)(now_ms() - t0));
             if (status == 200) {
                 current = i;
-                if (yt_mode) plex_log("youtube: %s", url_local[i] ? "at home, local network" : "away, through the internet");
+                if (bridge) plex_log("%s: %s", torsher_mode ? "torsher" : "youtube",
+                                     url_local[i] ? "at home, local network" : "away, through the internet");
                 return 0;
             }
         } else {
@@ -993,7 +1001,7 @@ int plex_prepare_stream(const char *rating_key, const char *session) {
     memcpy(path, "/video/:/transcode/universal/decision?", 39);
     stream_query(path + 38, 3200 - 38, rating_key, session);
     struct http_reply r;
-    int rc = api_get(path, &r, 15000);
+    int rc = api_get(path, &r, torsher_mode ? 65000 : 15000);
     free(path);
     if (rc != 0) return -1;
     char code[16] = "";
@@ -1383,6 +1391,50 @@ static int yt_init(void) {
     int locals = 0;
     for (int i = 0; i < url_count; i++) locals += url_local[i];
     plex_log("youtube: %d home + %d internet addresses", locals, url_count - locals);
+    return url_count ? 0 : -1;
+}
+
+/* torsher.conf (LOCAL=/INTERNET=/URL= lines pointing to xreal-bridge's /torsher endpoint);
+ * without it, reuses youtube.conf addresses with /torsher appended. */
+static int torsher_init(void) {
+    copy(token, sizeof(token), "torsher");
+    FILE *f = fopen(TORSHER_CONF, "r");
+    char line[256];
+    char remote[MAX_URLS][128];
+    int remote_count = 0;
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n ")] = '\0';
+            char *eq = strchr(line, '=');
+            if (!eq || line[0] == '#' || strncmp(eq + 1, "http://", 7)) continue;
+            *eq = '\0';
+            const char *v = eq + 1, *h = v + 7;
+            int local;
+            if (!strcmp(line, "LOCAL")) local = 1;
+            else if (!strcmp(line, "INTERNET")) local = 0;
+            else if (!strcmp(line, "URL"))
+                local = !strncmp(h, "192.168.", 8) || !strncmp(h, "10.", 3) || !strncmp(h, "169.254.", 8) ||
+                        (!strncmp(h, "172.", 4) && atoi(h + 4) >= 16 && atoi(h + 4) <= 31);
+            else continue;
+            if (local && url_count < MAX_URLS) { url_local[url_count] = 1; copy(urls[url_count++], sizeof(urls[0]), v); }
+            else if (!local && remote_count < MAX_URLS) copy(remote[remote_count++], sizeof(remote[0]), v);
+        }
+        fclose(f);
+        for (int i = 0; i < remote_count && url_count < MAX_URLS; i++) {
+            url_local[url_count] = 0;
+            copy(urls[url_count++], sizeof(urls[0]), remote[i]);
+        }
+    }
+    if (!url_count && yt_init() == 0) {
+        for (int i = 0; i < url_count; i++) {
+            size_t len = strlen(urls[i]);
+            while (len && urls[i][len - 1] == '/') urls[i][--len] = '\0';
+            if (len + 8 < sizeof(urls[0])) strcat(urls[i], "/torsher");
+        }
+    }
+    int locals = 0;
+    for (int i = 0; i < url_count; i++) locals += url_local[i];
+    plex_log("torsher: %d home + %d internet addresses", locals, url_count - locals);
     return url_count ? 0 : -1;
 }
 

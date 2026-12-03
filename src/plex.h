@@ -74,10 +74,12 @@ int plex_next_episode(const struct plex_item *episode, char *rating_key, size_t 
 int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[200]);
 int plex_option(const char *name);
 
-/* YouTube mode: the same client against the xreal-youtube service (port 27200) */
+/* YouTube / Torsher modes: the same client against xreal-bridge (port 27200) */
 void plex_set_youtube(int on);
+void plex_set_torsher(int on);
 void plex_set_low_memory(int on);   /* 720p streams (DP input keeps video memory busy) */
 int plex_is_youtube(void);
+int plex_is_torsher(void);
 int plex_yt_signed_in(void);                     /* 1 yes, 0 no, -1 no answer */
 int plex_yt_signin_start(char *code, size_t size);
 int plex_yt_signin_poll(void);                   /* 1 done, 0 pending, -1 expired */

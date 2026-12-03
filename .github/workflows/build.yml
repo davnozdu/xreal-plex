@@ -30,7 +30,10 @@ jobs:
           readelf -d dist/xreal_plex | grep -E "NEEDED|RPATH|RUNPATH"
           readelf -V dist/xreal_plex | grep -o "GLIBC_[0-9.]*" | sort -u
           cp device/app.conf dist/app.conf
-          (cd dist && sha256sum xreal_plex app.conf > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          cp device/youtube.conf dist/youtube.conf
+          cp device/torsher.conf dist/torsher.conf
+          cp device/torsher-service.conf dist/torsher-service.conf
+          (cd dist && sha256sum xreal_plex app.conf youtube.conf torsher.conf > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - uses: actions/upload-artifact@v4
         with:

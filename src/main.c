@@ -280,25 +280,29 @@ static int single_instance(void) {
 /* YouTube and Plex are this same program in two modes: starting one closes the other (and its
  * player) completely, so two portals never hold the screen, the buttons, MMZ and Pilot's state. */
 static void close_other_mode(void) {
-    const char *other_file = strcmp(pid_file, "/tmp/xreal_youtube.pid") ? "/tmp/xreal_youtube.pid"
-                                                                         : "/tmp/xreal_plex.pid";
-    FILE *f = fopen(other_file, "r");
-    if (!f) return;
-    int other = 0;
-    int ok = fscanf(f, "%d", &other) == 1;
-    fclose(f);
-    if (!ok || other <= 0 || other == getpid() || kill(other, 0) != 0) return;
-    char path[64], comm[64] = "";
-    snprintf(path, sizeof(path), "/proc/%d/comm", other);
-    FILE *c = fopen(path, "r");
-    int same = c && fgets(comm, sizeof(comm), c) && !strncmp(comm, "xreal_plex", 10);
-    if (c) fclose(c);
-    if (!same) return;
-    plex_log("closing the other portal (pid %d)", other);
-    kill(other, SIGTERM);
-    for (int i = 0; i < 40 && kill(other, 0) == 0; i++) usleep(100000);
-    if (kill(other, 0) == 0) { kill(other, SIGKILL); usleep(300000); }
-    stop_other_players();   /* a film it had started */
+    static const char *const pids[] = {
+        "/tmp/xreal_plex.pid", "/tmp/xreal_youtube.pid", "/tmp/xreal_torsher.pid"
+    };
+    for (size_t i = 0; i < sizeof(pids) / sizeof(pids[0]); i++) {
+        if (!strcmp(pid_file, pids[i])) continue;
+        FILE *f = fopen(pids[i], "r");
+        if (!f) continue;
+        int other = 0;
+        int ok = fscanf(f, "%d", &other) == 1;
+        fclose(f);
+        if (!ok || other <= 0 || other == getpid() || kill(other, 0) != 0) continue;
+        char path[64], comm[64] = "";
+        snprintf(path, sizeof(path), "/proc/%d/comm", other);
+        FILE *c = fopen(path, "r");
+        int same = c && fgets(comm, sizeof(comm), c) && !strncmp(comm, "xreal_plex", 10);
+        if (c) fclose(c);
+        if (!same) continue;
+        plex_log("closing the other portal (pid %d)", other);
+        kill(other, SIGTERM);
+        for (int j = 0; j < 40 && kill(other, 0) == 0; j++) usleep(100000);
+        if (kill(other, 0) == 0) { kill(other, SIGKILL); usleep(300000); }
+        stop_other_players();   /* a film it had started */
+    }
 }
 
 struct player_command {
@@ -789,6 +793,9 @@ int main(int argc, char **argv) {
         plex_set_youtube(1);
         ui_set_youtube();
         pid_file = "/tmp/xreal_youtube.pid";
+    } else if (argc > 1 && !strcmp(argv[1], "--torsher")) {
+        plex_set_torsher(1);
+        pid_file = "/tmp/xreal_torsher.pid";
     }
     if (!single_instance()) {
         puts("xreal_plex: already running");
