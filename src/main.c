@@ -860,6 +860,7 @@ int main(int argc, char **argv) {
         pid_file = "/tmp/xreal_youtube.pid";
     } else if (argc > 1 && !strcmp(argv[1], "--torsher")) {
         plex_set_torsher(1);
+        ui_set_torsher();
         pid_file = "/tmp/xreal_torsher.pid";
     }
     if (!single_instance()) {

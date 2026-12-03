@@ -36,6 +36,10 @@
 int ui_cols = 6, ui_rows = 2, ui_poster_w = 240, ui_poster_h = 360;
 const char *ui_brand = "PLEX", *ui_login_title = "Sign in to Plex", *ui_login_site = "plex.tv/link";
 
+void ui_set_torsher(void) {
+    ui_brand = "TORRENTS";
+}
+
 void ui_set_youtube(void) {
     ui_cols = 4;
     ui_rows = 3;

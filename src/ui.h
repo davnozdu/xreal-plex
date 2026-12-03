@@ -14,6 +14,7 @@ extern const char *ui_brand, *ui_login_title, *ui_login_site;
 #define UI_PER_PAGE 12
 #define UI_POSTER_W ui_poster_w
 #define UI_POSTER_H ui_poster_h
+void ui_set_torsher(void);
 void ui_set_youtube(void);
 
 enum { FOCUS_TABS, FOCUS_GRID };
