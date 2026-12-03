@@ -213,11 +213,11 @@ enum {
 
 static int kbd_airmouse_load(void) {
     FILE *f = fopen(PORTAL_CONF, "r");
-    if (!f) return 0; /* default: hardware buttons */
+    if (!f) return 1; /* default: AirMouse enabled */
     char line[128];
-    int on = 0;
+    int on = 1;
     while (fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, "KBD_AIRMOUSE=", 13)) on = line[13] == '1';
+        if (!strncmp(line, "KBD_AIRMOUSE=", 13)) on = line[13] != '0';
     }
     fclose(f);
     return on;
