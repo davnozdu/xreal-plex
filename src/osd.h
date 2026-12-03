@@ -9,7 +9,7 @@ enum {
     OSD_HEIGHT = 1080,
     OSD_FORMAT_ARGB = 11,
     OSD_FORMAT_RGB565 = 2,
-    OSD_MAX_BUFFERS = 3,
+    OSD_MAX_BUFFERS = 4,
 };
 
 struct display_frame {

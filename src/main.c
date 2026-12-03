@@ -746,11 +746,14 @@ connected:
                     if (!strcmp(s.tabs[old].path, "@search")) {
                         plex_list_free(&s.levels[0].list);
                     }
-                    s.message = "Loading...";
-                    s.tab = tab;
-                    ui_draw_browser(&display, &s);
-                    osd_present(&display);
-                    s.tab = old;
+                    /* Only show "Loading..." when the target tab is not cached yet */
+                    if (s.tab_lists[tab].count == 0) {
+                        s.message = "Loading...";
+                        s.tab = tab;
+                        ui_draw_browser(&display, &s);
+                        osd_present(&display);
+                        s.tab = old;
+                    }
                     s.message = ui_switch_tab(&s, tab) == 0 ? NULL : "Cannot load this library";
                 }
             } else if (ev == EV_OK && !strcmp(s.tabs[s.tab].path, "@search")) {

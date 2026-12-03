@@ -67,9 +67,9 @@ int osd_open(struct osd *d, int rgb565) {
 
     struct display_pool_config cfg = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     d->pool = create_pool(&cfg);
-    if (d->pool < 0 && d->num_buffers > 2) {
-        d->num_buffers = 2;
-        cfg.block_count = 2;
+    while (d->pool < 0 && d->num_buffers > 2) {
+        d->num_buffers--;
+        cfg.block_count = (uint32_t)d->num_buffers;
         d->pool = create_pool(&cfg);
     }
     if (d->pool < 0) {
@@ -211,6 +211,23 @@ void osd_close(struct osd *d) {
     d->enabled = 0;
 }
 
+static inline void fill_row_565(uint16_t *line, int width, uint16_t color) {
+    int col = 0;
+    if (width >= 4) {
+        uint64_t c4 = (uint64_t)color;
+        c4 |= c4 << 16;
+        c4 |= c4 << 32;
+        while (col < width && (((uintptr_t)(line + col)) & 7u)) {
+            line[col++] = color;
+        }
+        uint64_t *q = (uint64_t *)(line + col);
+        int nq = (width - col) / 4;
+        for (int i = 0; i < nq; i++) q[i] = c4;
+        col += nq * 4;
+    }
+    while (col < width) line[col++] = color;
+}
+
 void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade) {
     if (x < 0) { width += x; x = 0; }
     if (y < 0) { height += y; y = 0; }
@@ -221,8 +238,7 @@ void osd_fill(struct osd *d, int x, int y, int width, int height, uint8_t shade)
         uint16_t color = (uint16_t)(((shade >> 3) << 11) | ((shade >> 2) << 5) | (shade >> 3));
         uint16_t *px = (uint16_t *)pixels_of(d);
         for (int row = y; row < y + height; row++) {
-            uint16_t *line = px + row * d->width + x;
-            for (int col = 0; col < width; col++) line[col] = color;
+            fill_row_565(px + row * d->width + x, width, color);
         }
         return;
     }
@@ -247,8 +263,7 @@ void osd_box(struct osd *d, int x, int y, int width, int height, int r, int g, i
         uint16_t color = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
         uint16_t *px = (uint16_t *)pixels_of(d);
         for (int row = y; row < y + height; row++) {
-            uint16_t *line = px + row * d->width + x;
-            for (int col = 0; col < width; col++) line[col] = color;
+            fill_row_565(px + row * d->width + x, width, color);
         }
         return;
     }
@@ -272,6 +287,16 @@ void osd_blit_565(struct osd *d, int x, int y, int w, int h, const uint16_t *src
      * для ARGB, иначе строки съезжают и картинка размазывается. */
     if (d->rgb565) {
         uint16_t *base = (uint16_t *)pixels_of(d);
+        if (sw == w && sh == h) {
+            size_t row_bytes = (size_t)(x1 - x0) * 2u;
+            int sx0 = x0 - x;
+            for (int row = y0; row < y1; row++) {
+                const uint16_t *srow = src + (size_t)(row - y) * (size_t)sw + sx0;
+                uint16_t *line = base + (size_t)row * (size_t)d->width + x0;
+                memcpy(line, srow, row_bytes);
+            }
+            return;
+        }
         for (int row = y0; row < y1; row++) {
             int sy = (int)((long)(row - y) * sh / h);
             if (sy >= sh) sy = sh - 1;
