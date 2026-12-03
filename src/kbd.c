@@ -1,17 +1,16 @@
-/* On-screen RU / EN / 123 keyboard for XREAL One Pro glasses.
+/* On-screen EN / RU / 123 keyboard for XREAL One Pro glasses.
  * Dual control:
  *   - Hardware buttons: + / - moves selection, ALT or center presses key, ALT x2 cancels.
- *   - AirMouse (IMU gyroscope via /lib/libimu.so): head movement aims a live cursor over
- *     the keys and highlights the key under the pointer; ALT or center clicks it. */
+ *   - AirMouse (direct ICM-45686 Linux IIO FIFO reader — completely bypasses pilot/Binder
+ *     so pilot stays SIGSTOP'd and never flickers or fights over the OLED display layer!). */
 
 #include "kbd.h"
 #include "keys.h"
 
 #include <dirent.h>
-#include <dlfcn.h>
+#include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
-/* ------------------------------------------------------------------ IMU AirMouse */
+/* ------------------------------------------------------------------ Direct IIO AirMouse */
 
 #define GYRO_SCALE (4000.0 / 8388608.0)
 #define PX_PER_DEG 32.0
@@ -27,176 +26,154 @@
 #define SMOOTH     0.45
 #define BIAS_LIMIT 2.5
 
-static volatile double g_dx = 0.0, g_dy = 0.0;
-static uint64_t g_last_ts = 0;
-static double g_rate_y = 0.0, g_rate_p = 0.0;
-static double g_bias_y = 0.0, g_bias_p = 0.0;
-static double g_prev_y = 0.0, g_prev_p = 0.0;
-static int g_still = 0, g_bias_updates = 0;
+struct direct_imu {
+    int fd;
+    uint8_t buf[4096];
+    size_t carry;
+    uint64_t last_ts;
+    double rate_y, rate_p;
+    double bias_y, bias_p;
+    double prev_y, prev_p;
+    int still, bias_updates;
+    double dx, dy;
+};
 
 static double dabs(double x) { return x < 0.0 ? -x : x; }
 static double dclamp(double x, double lo, double hi) { return x < lo ? lo : x > hi ? hi : x; }
 
-static void imu_parse_packet(const unsigned char *p) {
-    if (p[0] != 2) return;
-    uint64_t ts = 0;
-    uint32_t flags = 0;
-    int32_t rgx = 0, rgy = 0, rgz = 0;
-    memcpy(&ts, p + 0x05, 8);
-    memcpy(&flags, p + 0x15, 4);
-    memcpy(&rgx, p + 0x19, 4);
-    memcpy(&rgy, p + 0x1d, 4);
-    memcpy(&rgz, p + 0x21, 4);
-    if ((flags & 0x0b) != 0x0b || ts == g_last_ts) return;
+static void write_sysfs(const char *dir, const char *rel, const char *val) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    int fd = open(path, O_WRONLY);
+    if (fd >= 0) {
+        (void)!write(fd, val, strlen(val));
+        close(fd);
+    }
+}
 
-    double ry = (double)rgx * GYRO_SCALE;
-    double rz = (double)rgz * GYRO_SCALE;
+static void imu_open(struct direct_imu *m) {
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+
+    char dev_name[64] = "";
+    DIR *d = opendir("/sys/bus/iio/devices");
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strncmp(e->d_name, "icm45600_", 9)) {
+                snprintf(dev_name, sizeof(dev_name), "%s", e->d_name);
+                break;
+            }
+        }
+        closedir(d);
+    }
+    if (!dev_name[0]) return;
+
+    char sys_dir[160], dev_path[128], en_path[200];
+    snprintf(sys_dir, sizeof(sys_dir), "/sys/bus/iio/devices/%s", dev_name);
+    snprintf(dev_path, sizeof(dev_path), "/dev/%s", dev_name);
+    snprintf(en_path, sizeof(en_path), "%s/buffer/enable", sys_dir);
+
+    int already_enabled = 0;
+    FILE *ef = fopen(en_path, "r");
+    if (ef) {
+        char line[16] = "";
+        if (fgets(line, sizeof(line), ef) && line[0] == '1') already_enabled = 1;
+        fclose(ef);
+    }
+    if (!already_enabled) {
+        write_sysfs(sys_dir, "in_accel_enable", "0");
+        write_sysfs(sys_dir, "in_anglvel_enable", "0");
+        write_sysfs(sys_dir, "scan_elements/in_accel_en", "1");
+        write_sysfs(sys_dir, "buffer/length", "2048");
+        write_sysfs(sys_dir, "buffer/enable", "1");
+        write_sysfs(sys_dir, "misc_batchmode_timeout", "0");
+        write_sysfs(sys_dir, "in_high_res_mode", "1");
+        write_sysfs(sys_dir, "in_accel_scale", "4");
+        write_sysfs(sys_dir, "in_accel_rate", "800");
+        write_sysfs(sys_dir, "in_accel_enable", "1");
+        write_sysfs(sys_dir, "in_anglvel_scale", "4");
+        write_sysfs(sys_dir, "in_anglvel_rate", "800");
+        write_sysfs(sys_dir, "in_anglvel_enable", "1");
+    }
+
+    m->fd = open(dev_path, O_RDONLY | O_NONBLOCK);
+}
+
+static void imu_close(struct direct_imu *m) {
+    if (m->fd >= 0) close(m->fd);
+    m->fd = -1;
+    m->carry = 0;
+}
+
+static void imu_sample(struct direct_imu *m, uint64_t ts_ns, int32_t gx, int32_t gz) {
+    if (ts_ns == m->last_ts) return;
+    double ry = (double)gx * GYRO_SCALE;
+    double rz = (double)gz * GYRO_SCALE;
     double dt = 0.0;
-    if (g_last_ts > 0 && ts > g_last_ts) {
-        dt = (double)(ts - g_last_ts) * 1e-9;
+    if (m->last_ts > 0 && ts_ns > m->last_ts) {
+        dt = (double)(ts_ns - m->last_ts) * 1e-9;
         if (dt > 0.05) dt = 0.0;
     }
-    g_last_ts = ts;
+    m->last_ts = ts_ns;
 
-    double dy = dabs(ry - g_prev_y);
-    double dp = dabs(rz - g_prev_p);
-    g_prev_y = ry;
-    g_prev_p = rz;
+    double dy = dabs(ry - m->prev_y);
+    double dp = dabs(rz - m->prev_p);
+    m->prev_y = ry;
+    m->prev_p = rz;
     if (dabs(ry) < 2.0 && dabs(rz) < 2.0 && dy < 0.4 && dp < 0.4) {
-        if (++g_still >= 40) {
-            double k = g_bias_updates < 100 ? 0.02 : 0.001;
-            g_bias_y = dclamp(g_bias_y + (ry - g_bias_y) * k, -BIAS_LIMIT, BIAS_LIMIT);
-            g_bias_p = dclamp(g_bias_p + (rz - g_bias_p) * k, -BIAS_LIMIT, BIAS_LIMIT);
-            g_bias_updates++;
+        if (++m->still >= 40) {
+            double k = m->bias_updates < 100 ? 0.02 : 0.001;
+            m->bias_y = dclamp(m->bias_y + (ry - m->bias_y) * k, -BIAS_LIMIT, BIAS_LIMIT);
+            m->bias_p = dclamp(m->bias_p + (rz - m->bias_p) * k, -BIAS_LIMIT, BIAS_LIMIT);
+            m->bias_updates++;
         }
     } else {
-        g_still = 0;
+        m->still = 0;
     }
 
-    double cy = ry - g_bias_y;
-    double cz = rz - g_bias_p;
+    double cy = ry - m->bias_y;
+    double cz = rz - m->bias_p;
     if (dabs(cy) < DEADZONE) cy = 0.0;
     if (dabs(cz) < DEADZONE) cz = 0.0;
-    g_rate_y += (cy - g_rate_y) * SMOOTH;
-    g_rate_p += (cz - g_rate_p) * SMOOTH;
+    m->rate_y += (cy - m->rate_y) * SMOOTH;
+    m->rate_p += (cz - m->rate_p) * SMOOTH;
 
     if (dt > 0.0) {
-        g_dy += g_rate_y * dt * PX_PER_DEG;
-        g_dx += -g_rate_p * dt * PX_PER_DEG;
+        m->dy += m->rate_y * dt * PX_PER_DEG;
+        m->dx += -m->rate_p * dt * PX_PER_DEG;
     }
 }
 
-static void imu_on_batch(const void *data, int len) {
-    const unsigned char *buf = (const unsigned char *)data;
-    if (!buf || len < 128) return;
-    if (len >= 0x34 + 128) {
-        int count = (len - 0x34) / 128;
-        if (count > 10) count = 10;
-        for (int i = 0; i < count; i++) imu_parse_packet(buf + 0x34 + i * 128);
-    } else {
-        imu_parse_packet(buf);
-    }
-}
-
-/* Returns pilot pid if found; sets *stopped = 1 if pilot is in 'T' (SIGSTOP). */
-static pid_t find_pilot_state(int *stopped) {
-    *stopped = 0;
-    DIR *d = opendir("/proc");
-    if (!d) return 0;
-    struct dirent *e;
-    pid_t found = 0;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
-        char path[64], comm[32] = "";
-        snprintf(path, sizeof(path), "/proc/%.20s/comm", e->d_name);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        int match = fgets(comm, sizeof(comm), f) && strcmp(comm, "pilot\n") == 0;
-        fclose(f);
-        if (!match) continue;
-        found = (pid_t)strtol(e->d_name, NULL, 10);
-        snprintf(path, sizeof(path), "/proc/%.20s/stat", e->d_name);
-        f = fopen(path, "r");
-        if (f) {
-            char statline[256] = "";
-            if (fgets(statline, sizeof(statline), f)) {
-                char *rp = strrchr(statline, ')');
-                if (rp && rp[1] == ' ' && (rp[2] == 'T' || rp[2] == 't' || rp[2] == 'Z'))
-                    *stopped = 1;
+static void imu_drain(struct direct_imu *m) {
+    if (m->fd < 0) return;
+    for (;;) {
+        ssize_t n = read(m->fd, m->buf + m->carry, sizeof(m->buf) - m->carry);
+        if (n <= 0) break;
+        size_t total = m->carry + (size_t)n;
+        size_t off = 0;
+        while (off + 2 <= total) {
+            uint16_t hdr = (uint16_t)m->buf[off] | ((uint16_t)m->buf[off + 1] << 8);
+            size_t pkt_len = hdr == 3 ? 32 : (hdr == 1 || hdr == 2) ? 24 : (hdr == 0x11 || hdr == 0x12) ? 8 : 0;
+            if (pkt_len == 0) { off++; continue; }
+            if (off + pkt_len > total) break;
+            if (hdr == 3) {
+                const uint8_t *p = m->buf + off;
+                int32_t gx = ((int32_t)(int8_t)p[11] << 16) | ((int32_t)p[12] << 8) | ((p[21] & 0x0F) << 4);
+                int32_t gz = ((int32_t)(int8_t)p[15] << 16) | ((int32_t)p[16] << 8) | ((p[23] & 0x0F) << 4);
+                uint64_t ts_ns = 0;
+                memcpy(&ts_ns, p + 24, 8);
+                imu_sample(m, ts_ns, gx, gz);
             }
-            fclose(f);
+            off += pkt_len;
         }
-        break;
+        m->carry = total - off;
+        if (m->carry > 0 && off > 0) memmove(m->buf, m->buf + off, m->carry);
+        if (m->carry >= sizeof(m->buf)) m->carry = 0;
     }
-    closedir(d);
-    return found;
 }
 
-struct imu_handle {
-    void *lib;
-    int (*set_cb_eis)(void (*)(const void *, int));
-    int (*set_cb)(void (*)(const void *, int));
-    int (*stop)(void);
-    pid_t resumed_pilot;
-    int active;
-};
-
-static void imu_open(struct imu_handle *h) {
-    memset(h, 0, sizeof(*h));
-    g_dx = g_dy = 0.0;
-    g_last_ts = 0;
-    g_rate_y = g_rate_p = g_bias_y = g_bias_p = g_prev_y = g_prev_p = 0.0;
-    g_still = g_bias_updates = 0;
-
-    /* libimu.so uses Binder IPC to pilot: if pilot is SIGSTOP'd by xreal_plex,
-     * NRImuStart() would block forever unless we resume pilot first. */
-    int pilot_stopped = 0;
-    pid_t pilot_pid = find_pilot_state(&pilot_stopped);
-    if (pilot_pid <= 0) return;
-    if (pilot_stopped) {
-        if (kill(pilot_pid, SIGCONT) != 0) return;
-        h->resumed_pilot = pilot_pid;
-        usleep(80000);
-    }
-
-    h->lib = dlopen("/lib/libimu.so", RTLD_LAZY);
-    if (!h->lib) {
-        if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
-        h->resumed_pilot = 0;
-        return;
-    }
-    h->set_cb_eis = dlsym(h->lib, "NRImuSetCallback_EIS");
-    h->set_cb = dlsym(h->lib, "NRImuSetCallback");
-    int (*start)(void) = dlsym(h->lib, "NRImuStart");
-    h->stop = dlsym(h->lib, "NRImuStop");
-    if ((!h->set_cb_eis && !h->set_cb) || !start || !h->stop) {
-        dlclose(h->lib);
-        if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
-        memset(h, 0, sizeof(*h));
-        return;
-    }
-    if (start() != 0) {
-        dlclose(h->lib);
-        if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
-        memset(h, 0, sizeof(*h));
-        return;
-    }
-    if (h->set_cb_eis) h->set_cb_eis(imu_on_batch);
-    if (h->set_cb) h->set_cb(imu_on_batch);
-    h->active = 1;
-}
-
-static void imu_close(struct imu_handle *h) {
-    if (!h->active) return;
-    if (h->set_cb_eis) h->set_cb_eis(NULL);
-    if (h->set_cb) h->set_cb(NULL);
-    if (h->stop) h->stop();
-    if (h->lib) dlclose(h->lib);
-    if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
-    memset(h, 0, sizeof(*h));
-}
-
-/* ------------------------------------------------------------------ layouts */
+/* ------------------------------------------------------------------ settings & layouts */
 
 enum {
     ACT_CHAR = 0,
@@ -311,13 +288,13 @@ static int build_keys(int layout, int mouse_on, struct kbd_key *keys, int max_ke
 
     /* Bottom action row */
     struct { const char *lbl; int w; int act; } acts[] = {
-        { lang_label,                           120, ACT_LANG },
-        { mouse_on ? "Mouse:ON" : "Mouse:OFF",  240, ACT_MOUSE },
-        { "Space",                              280, ACT_SPACE },
-        { "Del",                                180, ACT_BACKSPACE },
-        { "Clear",                              180, ACT_CLEAR },
-        { "Search",                             240, ACT_SEARCH },
-        { "Cancel",                             190, ACT_CANCEL },
+        { lang_label,                          120, ACT_LANG },
+        { mouse_on ? "Mouse:ON" : "Mouse:OFF", 240, ACT_MOUSE },
+        { "Space",                             280, ACT_SPACE },
+        { "Del",                               180, ACT_BACKSPACE },
+        { "Clear",                             180, ACT_CLEAR },
+        { "Search",                            240, ACT_SEARCH },
+        { "Cancel",                            190, ACT_CANCEL },
     };
     int acnt = (int)(sizeof(acts) / sizeof(acts[0]));
     int total_w = (acnt - 1) * gap;
@@ -347,20 +324,17 @@ static void draw_kbd(struct osd *d, const char *text, const struct kbd_key *keys
                      int sel, int layout, int aim_mode, int cx, int cy) {
     osd_box(d, 0, 0, OSD_WIDTH, OSD_HEIGHT, 12, 15, 22);
 
-    /* Title */
     const char *lname = layout == 0 ? "EN" : layout == 1 ? "RU" : "123";
     char hdr[96];
     snprintf(hdr, sizeof(hdr), "Search  [%s]  %s", lname, aim_mode ? "· AirMouse" : "· Buttons");
     osd_text(d, 160, 82, hdr, 3, 48);
 
-    /* Input box */
     osd_box(d, 160, 154, OSD_WIDTH - 320, 112, 24, 30, 44);
     osd_box(d, 160, 262, OSD_WIDTH - 320, 4, 66, 140, 250);
     char shown[180];
     snprintf(shown, sizeof(shown), "%s_", text);
     osd_text(d, 196, 186, shown, 3, 56);
 
-    /* Keys */
     for (int i = 0; i < count; i++) {
         const struct kbd_key *k = &keys[i];
         int hi = (i == sel);
@@ -385,10 +359,8 @@ static void draw_kbd(struct osd *d, const char *text, const struct kbd_key *keys
         osd_text(d, tx, ty, k->label, scale, 16);
     }
 
-    /* Footer hint */
     osd_text(d, 160, 950, "Head (AirMouse) or +/-: move   ALT / Center: press   ALT x2: cancel", 2, 90);
 
-    /* AirMouse crosshair cursor */
     if (aim_mode) {
         osd_box(d, cx - 18, cy - 2, 36, 4, 255, 225, 70);
         osd_box(d, cx - 2, cy - 18, 4, 36, 255, 225, 70);
@@ -423,50 +395,58 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
     }
 
     struct kbd_key keys[64];
-    int layout = 0; /* start with RU */
-    int mouse_on = kbd_airmouse_load(); /* default 0 = hardware buttons */
+    int layout = 0; /* start with EN */
+    int mouse_on = kbd_airmouse_load();
     int count = build_keys(layout, mouse_on, keys, 64);
     int sel = 0;
 
-    struct imu_handle imu;
+    struct direct_imu imu;
     memset(&imu, 0, sizeof(imu));
+    imu.fd = -1;
     if (mouse_on) imu_open(&imu);
 
     double cx = OSD_WIDTH / 2.0, cy = 520.0;
-    int aim_mode = mouse_on && imu.active;
+    int last_cx = (int)cx, last_cy = (int)cy;
+    int aim_mode = mouse_on && imu.fd >= 0;
     int dirty = 1;
+    int64_t last_draw = 0;
 
     int64_t alt_down_at = 0, alt_deadline = 0, mode_down_at = 0;
     int alt_taps = 0;
 
-    /* Flush stale input events */
     struct input_event ev;
     while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
 
     int result = 0;
     for (;;) {
-        if (dirty) {
+        int64_t now = kbd_now_ms();
+        if (dirty && (now - last_draw >= 30 || last_draw == 0)) {
             draw_kbd(d, buf, keys, count, sel, layout, aim_mode, (int)cx, (int)cy);
+            last_draw = now;
+            last_cx = (int)cx;
+            last_cy = (int)cy;
             dirty = 0;
         }
 
-        struct pollfd p = {.fd = kfd, .events = POLLIN};
-        (void)poll(&p, 1, 20); /* ~50 Hz for smooth AirMouse cursor */
+        struct pollfd pfds[2] = {
+            {.fd = kfd, .events = POLLIN},
+            {.fd = imu.fd, .events = POLLIN},
+        };
+        (void)poll(pfds, imu.fd >= 0 ? 2 : 1, 20);
 
-        int64_t now = kbd_now_ms();
+        now = kbd_now_ms();
         int trigger = 0; /* 1=press sel, 2=cancel */
 
-        /* Process IMU head motion */
-        if (imu.active) {
-            double dx = g_dx, dy = g_dy;
-            g_dx = 0.0;
-            g_dy = 0.0;
-            if (dabs(dx) + dabs(dy) > 1.2) {
-                cx = dclamp(cx + dx, 80.0, OSD_WIDTH - 80.0);
-                cy = dclamp(cy + dy, 120.0, OSD_HEIGHT - 80.0);
+        if (imu.fd >= 0) {
+            imu_drain(&imu);
+            if (dabs(imu.dx) + dabs(imu.dy) > 0.5) {
+                cx = dclamp(cx + imu.dx, 80.0, OSD_WIDTH - 80.0);
+                cy = dclamp(cy + imu.dy, 120.0, OSD_HEIGHT - 80.0);
+                imu.dx = 0.0;
+                imu.dy = 0.0;
                 aim_mode = 1;
-                dirty = 1;
                 int ix = (int)cx, iy = (int)cy;
+                int prev_sel = sel;
                 for (int i = 0; i < count; i++) {
                     if (ix >= keys[i].x && ix <= keys[i].x + keys[i].w &&
                         iy >= keys[i].y && iy <= keys[i].y + keys[i].h) {
@@ -474,10 +454,12 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
                         break;
                     }
                 }
+                if (sel != prev_sel || abs(ix - last_cx) >= 4 || abs(iy - last_cy) >= 4) {
+                    dirty = 1;
+                }
             }
         }
 
-        /* Process hardware temple buttons */
         while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
             if (ev.type != EV_KEY) continue;
             if (ev.code == KEY_CODE_ALT) {
@@ -538,8 +520,8 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
                 mouse_on = !mouse_on;
                 kbd_airmouse_save(mouse_on);
                 if (mouse_on) {
-                    if (!imu.active) imu_open(&imu);
-                    aim_mode = imu.active;
+                    if (imu.fd < 0) imu_open(&imu);
+                    aim_mode = imu.fd >= 0;
                 } else {
                     imu_close(&imu);
                     aim_mode = 0;
