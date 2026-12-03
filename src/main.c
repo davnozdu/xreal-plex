@@ -8,6 +8,7 @@
  * AAC stereo), reports the position to Plex every 10 s and on exit (resume points,
  * "watched" marks), then returns to the same page. */
 
+#include "kbd.h"
 #include "keys.h"
 #include "osd.h"
 #include "plex.h"
@@ -726,14 +727,55 @@ connected:
             if (ev == EV_BACK) return;
             if (ev == EV_NEXT || ev == EV_PREV) {
                 int tab = (s.tab + (ev == EV_NEXT ? 1 : s.tab_count - 1)) % s.tab_count;
-                /* ui_switch_tab keeps the page of s.tab, so s.tab must still be the old tab */
-                int old = s.tab;
-                s.message = "Loading...";
-                s.tab = tab;
-                ui_draw_browser(&display, &s);
-                osd_present(&display);
-                s.tab = old;
-                s.message = ui_switch_tab(&s, tab) == 0 ? NULL : "Cannot load this library";
+                if (!strcmp(s.tabs[tab].path, "@search")) {
+                    /* keep previous tab's list cached; show search prompt without HTTP */
+                    ui_posters_stop();
+                    if (s.tab != tab && strcmp(s.tabs[s.tab].path, "@search")) {
+                        plex_list_free(&s.tab_lists[s.tab]);
+                        s.tab_lists[s.tab] = s.levels[0].list;
+                        s.tab_cursor[s.tab] = s.levels[0].cursor;
+                        memset(&s.levels[0].list, 0, sizeof(s.levels[0].list));
+                    }
+                    s.depth = 0;
+                    s.tab = tab;
+                    s.levels[0].cursor = 0;
+                    s.message = "Нажмите ALT или центр, чтобы открыть клавиатуру";
+                } else {
+                    /* ui_switch_tab keeps the page of s.tab, so s.tab must still be the old tab */
+                    int old = s.tab;
+                    if (!strcmp(s.tabs[old].path, "@search")) {
+                        plex_list_free(&s.levels[0].list);
+                    }
+                    s.message = "Loading...";
+                    s.tab = tab;
+                    ui_draw_browser(&display, &s);
+                    osd_present(&display);
+                    s.tab = old;
+                    s.message = ui_switch_tab(&s, tab) == 0 ? NULL : "Cannot load this library";
+                }
+            } else if (ev == EV_OK && !strcmp(s.tabs[s.tab].path, "@search")) {
+                static char last_query[128] = "";
+                ui_posters_stop();
+                if (kbd_run(&display, kfd, last_query, sizeof(last_query)) && last_query[0]) {
+                    char spath[220];
+                    plex_search_path(last_query, spath, sizeof(spath));
+                    s.message = "Поиск...";
+                    ui_draw_browser(&display, &s);
+                    osd_present(&display);
+                    s.depth = 0;
+                    plex_list_free(&s.levels[0].list);
+                    plex_list_reset(&s.levels[0].list, spath);
+                    s.levels[0].cursor = 0;
+                    int got = plex_list_more(&s.levels[0].list, UI_PER_PAGE);
+                    if (got < 0) {
+                        s.message = "Ошибка поиска";
+                    } else if (s.levels[0].list.count == 0) {
+                        s.message = "Ничего не найдено";
+                    } else {
+                        s.message = NULL;
+                        s.focus = FOCUS_GRID;
+                    }
+                }
             } else if (ev == EV_OK && lv->list.count > 0) {
                 s.focus = FOCUS_GRID;
             }

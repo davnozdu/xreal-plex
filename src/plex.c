@@ -740,13 +740,18 @@ int plex_tabs(struct plex_tab *tabs, int max) {
         struct http_reply r;
         if (api_get("/tabs", &r, 8000) != 0) return -1;
         struct tag t;
-        for (const char *p = r.body; n < max && (p = next_tag(p, &t));) {
+        for (const char *p = r.body; n < max - 1 && (p = next_tag(p, &t));) {
             if (t.closing || strcmp(t.name, "Directory")) continue;
             attr(&t, "title", tabs[n].title, sizeof(tabs[n].title));
             attr(&t, "key", tabs[n].path, sizeof(tabs[n].path));
             if (tabs[n].title[0] && tabs[n].path[0]) n++;
         }
         free(r.body);
+        if (n < max) {
+            copy(tabs[n].title, sizeof(tabs[n].title), "Поиск");
+            copy(tabs[n].path, sizeof(tabs[n].path), "@search");
+            n++;
+        }
         return n;
     }
     if (n < max) {
@@ -771,12 +776,25 @@ int plex_tabs(struct plex_tab *tabs, int max) {
     } else {
         return -1;
     }
-    if (n < max) {
+    if (n < max - 1) {
         copy(tabs[n].title, sizeof(tabs[n].title), "Recently added");
         copy(tabs[n].path, sizeof(tabs[n].path), "/library/recentlyAdded");
         n++;
     }
+    if (n < max) {
+        copy(tabs[n].title, sizeof(tabs[n].title), "Поиск");
+        copy(tabs[n].path, sizeof(tabs[n].path), "@search");
+        n++;
+    }
     return n;
+}
+
+void plex_search_path(const char *query, char *out, size_t size) {
+    char enc[384];
+    url_encode(enc, sizeof(enc), query ? query : "");
+    if (yt_mode) snprintf(out, size, "/search?q=%s", enc);
+    else if (torsher_mode) snprintf(out, size, "/search?query=%s", enc);
+    else snprintf(out, size, "/hubs/search?query=%s", enc);
 }
 
 void plex_list_reset(struct plex_list *l, const char *path) {

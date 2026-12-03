@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SOURCES = ['main.c', 'plex.c', 'ui.c', 'osd.c', 'keys.c']
+SOURCES = ['main.c', 'plex.c', 'ui.c', 'osd.c', 'keys.c', 'kbd.c']
 LIBDL = {'dlopen', 'dlsym', 'dlerror', 'dlclose'}
 LIBM = {'pow', 'powf', 'ldexp', 'floor', 'floorf', 'ceil', 'ceilf', 'sqrt', 'sqrtf', 'exp', 'expf',
         'log', 'logf', 'fmod', 'fmodf', 'cos', 'cosf', 'sin', 'sinf', 'atan2', 'atan2f', 'frexp'}

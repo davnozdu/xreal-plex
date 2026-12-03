@@ -60,6 +60,8 @@ int plex_init(void);
 const char *plex_server(void);           /* the address in use, after plex_connect */
 int plex_connect(void);                   /* finds a reachable address, 0 = ok */
 int plex_tabs(struct plex_tab *tabs, int max);
+/* builds a URL-encoded search path for the active mode (YouTube / Torsher / Plex) */
+void plex_search_path(const char *query, char *out, size_t size);
 /* appends up to `size` items from path starting at l->count */
 int plex_list_more(struct plex_list *l, int size);
 void plex_list_reset(struct plex_list *l, const char *path);
