@@ -145,12 +145,52 @@ static void imu_close(struct imu_handle *h) {
 enum {
     ACT_CHAR = 0,
     ACT_LANG,
+    ACT_MOUSE,
     ACT_SPACE,
     ACT_BACKSPACE,
     ACT_CLEAR,
     ACT_SEARCH,
     ACT_CANCEL,
 };
+
+#define PORTAL_CONF "/usrdata/opt/var/portal.conf"
+
+static int kbd_airmouse_load(void) {
+    FILE *f = fopen(PORTAL_CONF, "r");
+    if (!f) return 0; /* default: hardware buttons */
+    char line[128];
+    int on = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "KBD_AIRMOUSE=", 13)) on = line[13] == '1';
+    }
+    fclose(f);
+    return on;
+}
+
+static void kbd_airmouse_save(int on) {
+    char lines[64][128];
+    int n = 0, found = 0;
+    FILE *f = fopen(PORTAL_CONF, "r");
+    if (f) {
+        while (n < 63 && fgets(lines[n], sizeof(lines[0]), f)) {
+            if (!strncmp(lines[n], "KBD_AIRMOUSE=", 13)) {
+                snprintf(lines[n], sizeof(lines[0]), "KBD_AIRMOUSE=%d\n", on ? 1 : 0);
+                found = 1;
+            }
+            n++;
+        }
+        fclose(f);
+    }
+    if (!found && n < 64) {
+        snprintf(lines[n++], sizeof(lines[0]), "KBD_AIRMOUSE=%d\n", on ? 1 : 0);
+    }
+    char tmp[160];
+    snprintf(tmp, sizeof(tmp), "%s.new", PORTAL_CONF);
+    f = fopen(tmp, "w");
+    if (!f) return;
+    for (int i = 0; i < n; i++) fputs(lines[i], f);
+    if (fclose(f) == 0) (void)rename(tmp, PORTAL_CONF);
+}
 
 struct kbd_key {
     int x, y, w, h;
@@ -177,7 +217,7 @@ static int count_row(const char *const *r) {
     return n;
 }
 
-static int build_keys(int layout, struct kbd_key *keys, int max_keys) {
+static int build_keys(int layout, int mouse_on, struct kbd_key *keys, int max_keys) {
     const char *const *rows[3];
     const char *lang_label;
     if (layout == 0) {
@@ -215,12 +255,13 @@ static int build_keys(int layout, struct kbd_key *keys, int max_keys) {
 
     /* Bottom action row */
     struct { const char *lbl; int w; int act; } acts[] = {
-        { lang_label, 160, ACT_LANG },
-        { "Пробел",   360, ACT_SPACE },
-        { "Удалить",  220, ACT_BACKSPACE },
-        { "Очистить", 220, ACT_CLEAR },
-        { "Найти",    260, ACT_SEARCH },
-        { "Отмена",   210, ACT_CANCEL },
+        { lang_label,                         120, ACT_LANG },
+        { mouse_on ? "Мышь:ВКЛ" : "Мышь:ВЫК", 240, ACT_MOUSE },
+        { "Пробел",                           280, ACT_SPACE },
+        { "Удалить",                          200, ACT_BACKSPACE },
+        { "Очист.",                           180, ACT_CLEAR },
+        { "Найти",                            220, ACT_SEARCH },
+        { "Отмена",                           190, ACT_CANCEL },
     };
     int acnt = (int)(sizeof(acts) / sizeof(acts[0]));
     int total_w = (acnt - 1) * gap;
@@ -327,14 +368,16 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
 
     struct kbd_key keys[64];
     int layout = 0; /* start with RU */
-    int count = build_keys(layout, keys, 64);
+    int mouse_on = kbd_airmouse_load(); /* default 0 = hardware buttons */
+    int count = build_keys(layout, mouse_on, keys, 64);
     int sel = 0;
 
     struct imu_handle imu;
-    imu_open(&imu);
+    memset(&imu, 0, sizeof(imu));
+    if (mouse_on) imu_open(&imu);
 
     double cx = OSD_WIDTH / 2.0, cy = 520.0;
-    int aim_mode = imu.active;
+    int aim_mode = mouse_on && imu.active;
     int dirty = 1;
 
     int64_t alt_down_at = 0, alt_deadline = 0, mode_down_at = 0;
@@ -432,7 +475,20 @@ int kbd_run(struct osd *d, int kfd, char *out, size_t out_size) {
                 dirty = 1;
             } else if (k->action == ACT_LANG) {
                 layout = (layout + 1) % 3;
-                count = build_keys(layout, keys, 64);
+                count = build_keys(layout, mouse_on, keys, 64);
+                if (sel >= count) sel = count - 1;
+                dirty = 1;
+            } else if (k->action == ACT_MOUSE) {
+                mouse_on = !mouse_on;
+                kbd_airmouse_save(mouse_on);
+                if (mouse_on) {
+                    if (!imu.active) imu_open(&imu);
+                    aim_mode = imu.active;
+                } else {
+                    imu_close(&imu);
+                    aim_mode = 0;
+                }
+                count = build_keys(layout, mouse_on, keys, 64);
                 if (sel >= count) sel = count - 1;
                 dirty = 1;
             } else if (k->action == ACT_SEARCH) {
