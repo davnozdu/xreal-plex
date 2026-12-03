@@ -694,6 +694,8 @@ connected:
     }
 
     int dirty = 1;
+    int tab_pending = -1;
+    int64_t tab_load_at = 0;
     for (;;) {
         if (dirty) {
             ui_draw_browser(&display, &s);
@@ -701,9 +703,16 @@ connected:
             dirty = 0;
         }
         /* posters arrive in the background; decode and show what is there */
-        int ev = next_event(150);
+        int ev = next_event(tab_pending >= 0 ? 50 : 150);
         if (ev == EV_NONE) {
-            if (ui_load_posters(&s, NULL)) {
+            if (tab_pending >= 0 && tab_pending == s.tab && now_ms() >= tab_load_at) {
+                int target = tab_pending;
+                tab_pending = -1;
+                s.message = ui_open_tab(&s, target) == 0 ? NULL : "Cannot load this library";
+                dirty = 1;
+                continue;
+            }
+            if (tab_pending < 0 && ui_load_posters(&s, NULL)) {
                 ui_draw_browser(&display, &s);
                 osd_present(&display);
             }
@@ -714,6 +723,7 @@ connected:
         if (ev == EV_HOME) {
             /* the portal's start: first tab (Continue), first card */
             go_home = 0;
+            tab_pending = -1;
             s.depth = 0;
             s.message = NULL;
             if (s.tab != 0) ui_switch_tab(&s, 0);
@@ -727,37 +737,41 @@ connected:
             if (ev == EV_BACK) return;
             if (ev == EV_NEXT || ev == EV_PREV) {
                 int tab = (s.tab + (ev == EV_NEXT ? 1 : s.tab_count - 1)) % s.tab_count;
-                if (!strcmp(s.tabs[tab].path, "@search")) {
-                    /* keep previous tab's list cached; show search prompt without HTTP */
-                    ui_posters_stop();
-                    if (s.tab != tab && strcmp(s.tabs[s.tab].path, "@search")) {
-                        plex_list_free(&s.tab_lists[s.tab]);
-                        s.tab_lists[s.tab] = s.levels[0].list;
-                        s.tab_cursor[s.tab] = s.levels[0].cursor;
+                int old = s.tab;
+                /* Save old tab's loaded cards into cache before leaving it */
+                if (old != tab && tab_pending != old && strcmp(s.tabs[old].path, "@search")) {
+                    if (s.levels[0].list.count > 0) {
+                        plex_list_free(&s.tab_lists[old]);
+                        s.tab_lists[old] = s.levels[0].list;
+                        s.tab_cursor[old] = s.levels[0].cursor;
                         memset(&s.levels[0].list, 0, sizeof(s.levels[0].list));
                     }
-                    s.depth = 0;
-                    s.tab = tab;
-                    s.levels[0].cursor = 0;
+                } else if (old != tab) {
+                    plex_list_free(&s.levels[0].list);
+                }
+                ui_posters_stop();
+                s.depth = 0;
+                s.tab = tab;
+                s.levels[0].cursor = 0;
+                if (!strcmp(s.tabs[tab].path, "@search")) {
+                    tab_pending = -1;
                     s.message = "Press ALT or center to open keyboard";
+                } else if (s.tab_lists[tab].count > 0) {
+                    /* Cached tab: instant 0ms switch! */
+                    s.levels[0].list = s.tab_lists[tab];
+                    s.levels[0].cursor = s.tab_cursor[tab];
+                    memset(&s.tab_lists[tab], 0, sizeof(s.tab_lists[tab]));
+                    tab_pending = -1;
+                    s.message = NULL;
                 } else {
-                    /* ui_switch_tab keeps the page of s.tab, so s.tab must still be the old tab */
-                    int old = s.tab;
-                    if (!strcmp(s.tabs[old].path, "@search")) {
-                        plex_list_free(&s.levels[0].list);
-                    }
-                    /* Only show "Loading..." when the target tab is not cached yet */
-                    if (s.tab_lists[tab].count == 0) {
-                        s.message = "Loading...";
-                        s.tab = tab;
-                        ui_draw_browser(&display, &s);
-                        osd_present(&display);
-                        s.tab = old;
-                    }
-                    s.message = ui_switch_tab(&s, tab) == 0 ? NULL : "Cannot load this library";
+                    /* Lazy load: switch tab immediately, fetch after 350ms pause */
+                    s.message = "Loading...";
+                    tab_pending = tab;
+                    tab_load_at = now_ms() + 350;
                 }
             } else if (ev == EV_OK && !strcmp(s.tabs[s.tab].path, "@search")) {
                 static char last_query[128] = "";
+                tab_pending = -1;
                 ui_posters_stop();
                 if (kbd_run(&display, kfd, last_query, sizeof(last_query)) && last_query[0]) {
                     char spath[220];
@@ -779,8 +793,14 @@ connected:
                         s.focus = FOCUS_GRID;
                     }
                 }
-            } else if (ev == EV_OK && lv->list.count > 0) {
-                s.focus = FOCUS_GRID;
+            } else if (ev == EV_OK) {
+                if (tab_pending == s.tab) {
+                    int target = tab_pending;
+                    tab_pending = -1;
+                    s.message = ui_open_tab(&s, target) == 0 ? NULL : "Cannot load this library";
+                    lv = ui_top(&s);
+                }
+                if (lv->list.count > 0) s.focus = FOCUS_GRID;
             }
             continue;
         }
