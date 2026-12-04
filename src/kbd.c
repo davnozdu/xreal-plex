@@ -211,7 +211,18 @@ static void iio_enable(int on) {
     }
 }
 
+static int g_imu_ready = 0;   /* libimu запущен один раз за жизнь процесса */
+
 static void imu_open(struct imu_handle *h) {
+    if (g_imu_ready) {
+        /* повторный вход: NRImuStop/NRImuStart плохо переживают цикл, поэтому поток
+         * не перезапускаем — только возвращаем буферы IIO и снова слушаем сэмплы */
+        iio_enable(1);
+        g_dx = g_dy = 0.0;
+        g_last_ts = 0;
+        h->active = 1;
+        return;
+    }
     memset(h, 0, sizeof(*h));
     g_dx = g_dy = 0.0;
     g_last_ts = 0;
@@ -248,10 +259,17 @@ static void imu_open(struct imu_handle *h) {
     if (h->set_cb_eis) h->set_cb_eis(imu_on_batch);
     if (h->set_cb) h->set_cb(imu_on_batch);
     h->active = 1;
+    g_imu_ready = 1;
 }
 
 static void imu_close(struct imu_handle *h) {
     if (!h->active) return;
+    if (g_imu_ready) {
+        /* сенсоры в 0, поток libimu остаётся живым для следующего входа */
+        h->active = 0;
+        iio_enable(0);
+        return;
+    }
     if (h->set_cb_eis) h->set_cb_eis(NULL);
     if (h->set_cb) h->set_cb(NULL);
     if (h->stop) h->stop();
