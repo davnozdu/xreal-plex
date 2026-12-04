@@ -2,6 +2,7 @@
  * Only the temple buttons drive it, so everything is a single linear cursor. */
 
 #include "ui.h"
+#include "plex.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -38,6 +39,10 @@ const char *ui_brand = "PLEX", *ui_login_title = "Sign in to Plex", *ui_login_si
 
 void ui_set_torsher(void) {
     ui_brand = "TORRENTS";
+}
+
+void ui_set_iptv(void) {
+    ui_brand = "IPTV";
 }
 
 void ui_set_youtube(void) {
@@ -121,6 +126,12 @@ static uint16_t *decode(const char *path, int dw, int dh) {
     int len = 0;
     unsigned char *buf = read_file(path, &len);
     if (!buf) return NULL;
+    int iw = 0, ih = 0, ic = 0;
+    if (len <= 0 || !stbi_info_from_memory(buf, len, &iw, &ih, &ic) || iw <= 0 || ih <= 0 ||
+        iw > 4096 || ih > 4096 || (int64_t)iw * ih > 8 * 1024 * 1024) {
+        free(buf);
+        return NULL;
+    }
     int w = 0, h = 0, comp = 0;
     unsigned char *rgb = stbi_load_from_memory(buf, len, &w, &h, &comp, 3);
     free(buf);
@@ -130,18 +141,28 @@ static uint16_t *decode(const char *path, int dw, int dh) {
     }
     uint16_t *out = malloc((size_t)dw * (size_t)dh * 2);
     if (out) {
+        if (plex_is_iptv()) for (int i = 0; i < dw * dh; i++) out[i] = 0x2104;
         int sw = w, sh = h;
-        if ((long)w * dh > (long)h * dw) sw = (int)((long)h * dw / dh);
-        else sh = (int)((long)w * dh / dw);
+        if (plex_is_iptv()) {
+            if ((long)w * dh > (long)h * dw) sh = (int)((long)w * dh / dw);
+            else sw = (int)((long)h * dw / dh);
+        } else {
+            if ((long)w * dh > (long)h * dw) sw = (int)((long)h * dw / dh);
+            else sh = (int)((long)w * dh / dw);
+        }
         if (sw < 1) sw = 1;
         if (sh < 1) sh = 1;
         int ox = (w - sw) / 2, oy = (h - sh) / 2;
-        for (int y = 0; y < dh; y++) {
-            int sy = oy + (int)((long)y * sh / dh);
+        int dx = plex_is_iptv() ? (dw - (int)((long)sw * dw / w)) / 2 : 0;
+        int dy = plex_is_iptv() ? (dh - (int)((long)sh * dh / h)) / 2 : 0;
+        int rw = plex_is_iptv() ? dw - 2 * dx : dw;
+        int rh = plex_is_iptv() ? dh - 2 * dy : dh;
+        for (int y = 0; y < rh; y++) {
+            int sy = oy + (int)((long)y * sh / rh);
             const unsigned char *row = rgb + (size_t)sy * (size_t)w * 3;
-            for (int x = 0; x < dw; x++) {
-                const unsigned char *p = row + (size_t)(ox + (int)((long)x * sw / dw)) * 3;
-                out[(size_t)y * dw + x] = (uint16_t)(((p[0] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[2] >> 3));
+            for (int x = 0; x < rw; x++) {
+                const unsigned char *p = row + (size_t)(ox + (int)((long)x * sw / rw)) * 3;
+                out[(size_t)(y + dy) * dw + x + dx] = (uint16_t)(((p[0] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[2] >> 3));
             }
         }
     }
@@ -315,8 +336,15 @@ void ui_draw_browser(struct osd *d, struct ui_state *s) {
 
     if (s->message) {
         osd_text(d, 120, 400, s->message, 2, 100);
+    } else if (!strcmp(s->tabs[s->tab].path, "@settings")) {
+        osd_text(d, 120, 180, "НАСТРОЙКИ PLEX", 3, 100);
+        osd_text(d, 120, 260, plex_option("SKIP_INTRO")
+                 ? "Автопропуск заставок: ВКЛЮЧЕН"
+                 : "Автопропуск заставок: ВЫКЛЮЧЕН", 2, 100);
+        osd_text(d, 120, 330, "Нажмите OK, чтобы переключить", 1, 70);
     } else if (lv->list.count == 0) {
-        osd_text(d, 120, 400, "Nothing here", 2, 40);
+        const char *empty = plex_is_xtorr() && s->depth > 0 ? "Подходящих раздач пока нет." : "Nothing here";
+        osd_text(d, 120, 400, empty, 2, 55);
     } else {
         int page = lv->cursor / UI_PER_PAGE;
         int gap_x = (d->width - 240 - UI_COLS * UI_POSTER_W) / (UI_COLS - 1);
@@ -515,20 +543,30 @@ static void clock_text(char *out, size_t size, int64_t ms) {
 void ui_details_setup(struct ui_details *u) {
     u->buttons = 0;
     const struct plex_item *it = &u->info.item;
-    if (it->offset_ms > 0 && it->duration_ms > 0) {
+    int xtorr = plex_is_xtorr();
+    int iptv = plex_is_iptv();
+    int playable = !(iptv && it->rating_key[0] == 'p');
+    if (!playable) {
+        /* передача из программы: только описание, играть нечего */
+    } else if (it->offset_ms > 0 && it->duration_ms > 0 && (!xtorr || it->offset_ms < it->duration_ms)) {
         char t[16];
         clock_text(t, sizeof(t), it->offset_ms);
-        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "RESUME %s", t);
-        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "FROM START");
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), xtorr ? "Продолжить %s" : "RESUME %s", t);
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "%s", xtorr ? "С начала" : "FROM START");
     } else {
-        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "PLAY");
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "%s", xtorr ? "Играть" : "PLAY");
     }
     if (u->info.audio_count > 1)
         snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "AUDIO: %.40s", u->info.audio[u->info.audio_sel < 0 ? 0 : u->info.audio_sel].label);
     if (u->info.sub_count > 0)
         snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "SUBS: %.40s", u->info.sub_sel >= 0 ? u->info.subs[u->info.sub_sel].label : "Off");
+    if (iptv && it->rating_key[0] == 'c') {
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "%s",
+                 u->info.favorite ? "★ Убрать из избранного" : "☆ В избранное");
+        snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "ПРОГРАММА");
+    }
     if (it->kind == PK_EPISODE && it->parent_key[0]) snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "EPISODES");
-    snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "BACK");
+    snprintf(u->labels[u->buttons++], sizeof(u->labels[0]), "%s", xtorr ? "Назад" : "BACK");
     if (u->button >= u->buttons) u->button = 0;
 }
 
@@ -558,7 +596,9 @@ void ui_draw_details(struct osd *d, struct ui_details *u) {
         y += 34;
     }
     y += 16;
-    text_wrap(d, x, y, u->info.summary, 1, 100, 14);
+    y = text_wrap(d, x, y, u->info.summary, 1, 100, 14);
+    if (u->info.attribution[0])
+        text_fit(d, x, y + 12, u->info.attribution, 1, 100);
 
     int rows = 1, rx = x;
     for (int i = 0; i < u->buttons; i++) {
@@ -638,6 +678,8 @@ void ui_draw_message(struct osd *d, const char *title, const char *lines) {
 
 void ui_draw_playing(struct osd *d, const char *title) {
     osd_box(d, 0, 0, d->width, d->height, 0, 0, 0);
-    osd_text(d, 160, 460, "Starting...", 2, 20);
+    osd_text(d, 160, 460, plex_is_xtorr() ? "Ждите, идёт подключение" : "Starting...", 2, 40);
     text_fit(d, 160, 520, title, 2, 100);
+    if (plex_is_xtorr())
+        osd_text(d, 160, 600, "2 нажатия ALT или X: отмена   ·   удержать ALT 2 с: выход", 2, 90);
 }
