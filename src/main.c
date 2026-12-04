@@ -44,6 +44,8 @@ enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK, EV_IDLE, EV_HOME };
 static struct osd display;
 static int kfd = -1;
 static int alt_taps, quit_all, go_home;
+static int torrent_connecting, connect_x_taps;
+static int64_t connect_x_deadline;
 static int64_t alt_deadline, last_key, alt_down_at, mode_down_at;
 #define HOLD_EXIT_MS 2000   /* ALT held this long closes the app from any page */
 #define TAP_MAX_MS 700
@@ -80,7 +82,15 @@ static void pump_keys(void) {
             if (ev.value == 1) {
                 mode_down_at = now_ms();
             } else if (ev.value == 0 && mode_down_at) {
-                if (now_ms() - mode_down_at < TAP_MAX_MS && pending_count < 16) pending[pending_count++] = EV_OK;
+                int64_t now = now_ms();
+                if (now - mode_down_at < TAP_MAX_MS) {
+                    if (torrent_connecting) {
+                        connect_x_taps = now <= connect_x_deadline ? connect_x_taps + 1 : 1;
+                        connect_x_deadline = now + DOUBLE_TAP_MS;
+                    } else if (pending_count < 16) {
+                        pending[pending_count++] = EV_OK;
+                    }
+                }
                 mode_down_at = 0;
             }
             last_key = now_ms();
@@ -147,7 +157,7 @@ static int next_event(int timeout_ms) {
         int ready = poll(&p, 1, wait);
         if (ready > 0 && (p.revents & POLLIN)) continue;   /* pump_keys() at the top reads it */
         if (ready > 0) usleep(50000);   /* POLLERR/HUP on event0: never spin on it */
-        if (now_ms() >= until && !alt_taps) return EV_NONE;
+        if (now_ms() >= until) return EV_NONE;
     }
 }
 
@@ -282,7 +292,8 @@ static int single_instance(void) {
  * player) completely, so two portals never hold the screen, the buttons, MMZ and Pilot's state. */
 static void close_other_mode(void) {
     static const char *const pids[] = {
-        "/tmp/xreal_plex.pid", "/tmp/xreal_youtube.pid", "/tmp/xreal_torsher.pid"
+        "/tmp/xreal_plex.pid", "/tmp/xreal_youtube.pid", "/tmp/xreal_torsher.pid",
+        "/tmp/xreal_xtorr.pid", "/tmp/xreal_iptv.pid"
     };
     for (size_t i = 0; i < sizeof(pids) / sizeof(pids[0]); i++) {
         if (!strcmp(pid_file, pids[i])) continue;
@@ -317,6 +328,11 @@ static void send_cmd(int fd, int op, int64_t value) {
     if (fd >= 0) (void)!write(fd, &cmd, sizeof(cmd));
 }
 
+static int cancel_torrent_wait(void) {
+    int ev = next_event(0);
+    return ev == EV_IDLE || ev == EV_HOME || ev == EV_BACK || alt_taps >= 2 || connect_x_taps >= 2;
+}
+
 /* 1 = reached the credits / the end (go on with the next episode), 0 = stopped by the user */
 static int play(struct ui_details *u, int64_t start_ms) {
     const struct plex_item *it = &u->info.item;
@@ -334,6 +350,32 @@ static int play(struct ui_details *u, int64_t start_ms) {
     stop_other_players();
     ui_posters_stop();
     int yt = plex_is_youtube();
+    int xtorr = plex_is_xtorr();
+    int iptv = plex_is_iptv();
+    if (xtorr || iptv) {
+        ui_draw_playing(&display, u->info.heading);
+        osd_present(&display);
+        torrent_connecting = 1;
+        connect_x_taps = 0;
+        connect_x_deadline = 0;
+        int result = plex_xtorr_stream(it->rating_key, url, sizeof(url), cancel_torrent_wait);
+        torrent_connecting = 0;
+        if (result == -2) {
+            alt_taps = pending_count = 0;
+            alt_down_at = mode_down_at = 0;
+            plex_stop(session);
+            plex_log("xtorr: connecting cancelled for %s", it->rating_key);
+            return 0;
+        }
+        if (result != 0) {
+            plex_log("xtorr/iptv: no stream for %s", it->rating_key);
+            ui_draw_message(&display, "Канал недоступен", "ALT возвращает к списку.");
+            osd_present(&display);
+            sleep(2);
+            return 0;
+        }
+        goto start_player;
+    }
     if (yt) {
         if (plex_yt_play_url(it->rating_key, url, sizeof(url), audio_url, sizeof(audio_url)) != 0) {
             plex_log("youtube: no stream for %s", it->rating_key);
@@ -385,6 +427,11 @@ start_player:
         snprintf(start, sizeof(start), "%lld", (long long)start_ms);
         snprintf(status, sizeof(status), "%d", st_fds[1]);
         snprintf(control, sizeof(control), "%d", ctl_fds[0]);
+        if (xtorr || iptv) {
+            execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--report-audio", "--start-ms", start,
+                  "--status-fd", status, "--control-fd", control, url, (char *)NULL);
+            _exit(127);
+        }
         if (st_fds[1] >= 0 && ctl_fds[0] >= 0 && audio_url[0])   /* separate audio (YouTube via yt-dlp) */
             execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, "--status-fd", status,
                   "--control-fd", control, "--audio-url", audio_url, url, (char *)NULL);
@@ -413,6 +460,7 @@ start_player:
                         if (s.position_ms > 0) st.position_ms = s.position_ms;
                         if (s.duration_ms > 0) st.duration_ms = s.duration_ms;
                         st.phase = s.phase;
+                        st.reserved = s.reserved;
                     }
                     if (n == 0) { close(fd); fd = -1; }
                 }
@@ -452,7 +500,7 @@ start_player:
         finished = 1;
     plex_log("player done: exit %d, position %lld / %lld%s", WIFEXITED(status) ? WEXITSTATUS(status) : -1,
              (long long)st.position_ms, (long long)st.duration_ms, finished ? ", finished" : "");
-    if (!yt && finished) {
+    if (!yt && !xtorr && finished) {
         plex_scrobble(it->rating_key);
         plex_timeline(it->rating_key, "stopped", st.duration_ms > 0 ? st.duration_ms : st.position_ms,
                       st.duration_ms, session);
@@ -461,24 +509,30 @@ start_player:
     }
     if (!yt) {
         plex_stop(session);
-        unlink(SESSION_FILE);
+        if (!xtorr) unlink(SESSION_FILE);
     }
     if (screen_open() != 0) { quit_all = 1; return finished; }   /* no screen: leave cleanly */
     alt_down_at = mode_down_at = 0;   /* the player had the buttons: a release now has no press */
     alt_taps = 0;
     pending_count = 0;
+    if (xtorr && (st.reserved & 1)) {
+        ui_draw_message(&display, "Разрешение выше 1080p", "Выберите другую раздачу.");
+        osd_present(&display);
+        sleep(2);
+    }
     return finished;
 }
 
 /* ------------------------------------------------------------------- screens */
 
-/* 0 = back, 1 = something was played (lists may have changed), 2 = show the episodes */
+/* 0 = back, 1 = played, 2 = episodes, 3 = torrent sources */
 static struct ui_details details;
 
 static int details_screen(const struct plex_item *it) {
     struct ui_details *u = &details;
     memset(u, 0, sizeof(*u));
-    ui_draw_playing(&display, it->title);
+    if (plex_is_xtorr() || plex_is_iptv()) ui_draw_message(&display, "Загрузка карточки", it->title);
+    else ui_draw_playing(&display, it->title);
     osd_present(&display);
     if (plex_is_youtube()) plex_yt_details(it, &u->info);
     else if (plex_details(it->rating_key, &u->info) != 0) return 0;
@@ -502,7 +556,19 @@ static int details_screen(const struct plex_item *it) {
         else if (ev == EV_PREV) u->button = (u->button + u->buttons - 1) % u->buttons;
         else if (ev == EV_OK) {
             const char *label = u->labels[u->button];
-            if (!strcmp(label, "BACK")) return played;
+            if (!strcmp(label, "BACK") || !strcmp(label, "Назад")) return played;
+            if (plex_is_iptv() && (!strncmp(label, "☆", 3) || !strncmp(label, "★", 3))) {
+                plex_iptv_fav(it->rating_key, strncmp(label, "☆", 3) == 0);
+                int keep = u->button;
+                if (plex_details(it->rating_key, &u->info) == 0) {
+                    ui_details_setup(u);
+                    u->button = keep < u->buttons ? keep : 0;
+                }
+                dirty = 1;
+                continue;
+            }
+            if (plex_is_iptv() && !strcmp(label, "ПРОГРАММА")) return 4;
+            if (plex_is_xtorr() && it->kind == PK_SHOW) return 3;
             if (!strcmp(label, "EPISODES")) return 2;
             if (!strncmp(label, "AUDIO:", 6)) {
                 plex_select_audio(&u->info, (u->info.audio_sel + 1) % u->info.audio_count);
@@ -521,7 +587,8 @@ static int details_screen(const struct plex_item *it) {
                 dirty = 1;
                 continue;
             }
-            int64_t start = !strncmp(label, "RESUME", 6) ? u->info.item.offset_ms : 0;
+            int64_t start = (!strncmp(label, "RESUME", 6) ||
+                             !strncmp(label, "Продолжить ", strlen("Продолжить "))) ? u->info.item.offset_ms : 0;
             for (;;) {
                 int finished = play(u, start);
                 played = 1;
@@ -564,7 +631,7 @@ static int details_screen(const struct plex_item *it) {
 static void reload_top(struct ui_state *s) {
     struct ui_level *lv = ui_top(s);
     int cursor = lv->cursor;
-    char path[160];
+    char path[sizeof lv->list.path];
     snprintf(path, sizeof(path), "%s", lv->list.path);
     plex_list_reset(&lv->list, path);
     while (plex_list_more(&lv->list, 60) > 0 && lv->list.count <= cursor) {}
@@ -665,6 +732,13 @@ static void browser(void) {
         if ((s.tab_count = plex_tabs(s.tabs, UI_MAX_TABS)) > 0) goto connected;
         if (!message_screen("YouTube: no tabs", "ALT tries again.")) return;
     }
+    while (plex_is_xtorr()) {
+        ui_draw_message(&display, "Connecting to Torrents...", "");
+        osd_present(&display);
+        if (plex_init() == 0 && plex_connect() == 0 && (s.tab_count = plex_tabs(s.tabs, UI_MAX_TABS)) > 0)
+            goto connected;
+        if (!message_screen("Torrent service unavailable", "ALT tries again.")) return;
+    }
     for (;;) {
         int have = plex_init() == 0;
         if (!have && plex_has_token() && plex_discover() == 0) have = 1;   /* token without addresses */
@@ -689,7 +763,8 @@ connected:
     /* start on Continue when it has something, otherwise on the first library */
     s.focus = FOCUS_GRID;
     if (ui_open_tab(&s, 0) != 0 || s.levels[0].list.count == 0) {
-        if (s.tab_count > 1) ui_open_tab(&s, 1);
+        if (s.tab_count > 1 && ui_open_tab(&s, 1) < 0 && plex_is_xtorr())
+            s.message = "Indexer unavailable. Check your internet connection.";
         s.focus = FOCUS_TABS;
     }
 
@@ -774,7 +849,7 @@ connected:
                 tab_pending = -1;
                 ui_posters_stop();
                 if (kbd_run(&display, kfd, last_query, sizeof(last_query)) && last_query[0]) {
-                    char spath[220];
+                    char spath[sizeof s.levels[0].list.path];
                     plex_search_path(last_query, spath, sizeof(spath));
                     s.message = "Searching...";
                     ui_draw_browser(&display, &s);
@@ -816,9 +891,32 @@ connected:
             else if (s.depth == 0) s.focus = FOCUS_TABS;
         } else if (ev == EV_OK && lv->list.count > 0) {
             struct plex_item it = lv->list.items[lv->cursor];
-            if (it.kind == PK_MOVIE || it.kind == PK_EPISODE || it.kind == PK_OTHER) {
+            int xtorr = plex_is_xtorr();
+            if (xtorr && it.kind == PK_SHOW) {
+                if (details_screen(&it) != 3 || quit_all) {
+                    if (quit_all) return;
+                    continue;
+                }
+            }
+            if (xtorr && it.kind == PK_MOVIE && it.rating_key[0] == 'x') {
+                memset(&details, 0, sizeof(details));
+                if (plex_details(it.rating_key, &details.info) == 0) {
+                    const struct plex_item *item = &details.info.item;
+                    int64_t resume = item->offset_ms < item->duration_ms ? item->offset_ms : 0;
+                    play(&details, resume);
+                    if (quit_all) return;
+                    ui_forget_tab(&s, 0);
+                }
+            } else if (it.kind == PK_MOVIE || it.kind == PK_EPISODE || it.kind == PK_OTHER) {
                 int r = details_screen(&it);
                 if (quit_all) return;
+                if (r == 4) {
+                    struct plex_item ch = details.info.item;
+                    snprintf(ch.key, sizeof(ch.key), "/library/metadata/%s/children", ch.rating_key);
+                    snprintf(ch.title, sizeof(ch.title), "Программа");
+                    if (ui_push(&s, &ch) != 0) { s.message = "Нет программы"; }
+                    continue;
+                }
                 if (r == 2) {
                     /* the episode's season, cursor on this episode */
                     struct plex_item season = {0};
@@ -854,7 +952,15 @@ connected:
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
-    if (argc > 1 && !strcmp(argv[1], "--youtube")) {
+    if (argc > 1 && !strcmp(argv[1], "--iptv")) {
+        plex_set_iptv();
+        ui_set_iptv();
+        pid_file = "/tmp/xreal_iptv.pid";
+    } else if (argc > 1 && !strcmp(argv[1], "--xtorr")) {
+        plex_set_xtorr();
+        ui_set_torsher();
+        pid_file = "/tmp/xreal_xtorr.pid";
+    } else if (argc > 1 && !strcmp(argv[1], "--youtube")) {
         plex_set_youtube(1);
         ui_set_youtube();
         pid_file = "/tmp/xreal_youtube.pid";
