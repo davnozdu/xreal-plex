@@ -74,10 +74,14 @@ void plex_new_session(char out[33]);
 
 void plex_log(const char *fmt, ...) {
     (void)mkdir(PLEX_CACHE, 0755);
-    struct stat st;
-    if (stat(PLEX_LOG, &st) == 0 && st.st_size > 1024 * 1024) (void)unlink(PLEX_LOG);
     FILE *f = fopen(PLEX_LOG, "a");
     if (!f) return;
+    if (fseek(f, 0, SEEK_END) == 0 && ftell(f) > 1024 * 1024) {
+        fclose(f);
+        (void)unlink(PLEX_LOG);
+        f = fopen(PLEX_LOG, "a");
+        if (!f) return;
+    }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);   /* same clock as the player's [t ...] marks */
     fprintf(f, "[t %lld] ", (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
