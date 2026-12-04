@@ -144,6 +144,73 @@ struct imu_handle {
     int active;
 };
 
+/* IMU и магнитометр в простое выключены (12 % ядра на 800 Гц прерываниях).
+ * Включаем на время AirMouse, как это делает плеер в xreal_imu.c. */
+static void iio_write(const char *dir, const char *name, const char *val) {
+    char path[220];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fputs(val, f);
+    fclose(f);
+}
+
+static int g_iio_we_enabled = 0;
+
+static void iio_enable(int on) {
+    DIR *d = opendir("/sys/bus/iio/devices");
+    if (!d) return;
+    char imu[80] = "", mag[80] = "";
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!imu[0] && !strncmp(e->d_name, "icm45600_", 9)) snprintf(imu, sizeof imu, "%s", e->d_name);
+        else if (!mag[0] && !strncmp(e->d_name, "mmc5603", 7)) snprintf(mag, sizeof mag, "%s", e->d_name);
+    }
+    closedir(d);
+
+    if (on) {
+        if (!imu[0]) return;
+        char dir[120], en[160];
+        snprintf(dir, sizeof dir, "/sys/bus/iio/devices/%s", imu);
+        snprintf(en, sizeof en, "%s/buffer/enable", dir);
+        FILE *f = fopen(en, "r");
+        int was = 0;
+        if (f) { int c = fgetc(f); was = c == '1'; fclose(f); }
+        if (!was) {
+            iio_write(dir, "in_accel_enable", "0");
+            iio_write(dir, "in_anglvel_enable", "0");
+            iio_write(dir, "scan_elements/in_accel_en", "1");
+            iio_write(dir, "buffer/length", "2048");
+            iio_write(dir, "buffer/enable", "1");
+            iio_write(dir, "misc_batchmode_timeout", "0");
+            iio_write(dir, "in_high_res_mode", "1");
+            iio_write(dir, "in_accel_scale", "4");
+            iio_write(dir, "in_accel_rate", "800");
+            iio_write(dir, "in_accel_enable", "1");
+            iio_write(dir, "in_anglvel_scale", "4");
+            iio_write(dir, "in_anglvel_rate", "800");
+            iio_write(dir, "in_anglvel_enable", "1");
+            g_iio_we_enabled = 1;
+        }
+        if (mag[0]) {
+            char mdir[120];
+            snprintf(mdir, sizeof mdir, "/sys/bus/iio/devices/%s", mag);
+            iio_write(mdir, "buffer/enable", "1");
+        }
+    } else if (g_iio_we_enabled && imu[0]) {
+        char dir[120], mdir[120];
+        snprintf(dir, sizeof dir, "/sys/bus/iio/devices/%s", imu);
+        iio_write(dir, "in_accel_enable", "0");
+        iio_write(dir, "in_anglvel_enable", "0");
+        iio_write(dir, "buffer/enable", "0");
+        if (mag[0]) {
+            snprintf(mdir, sizeof mdir, "/sys/bus/iio/devices/%s", mag);
+            iio_write(mdir, "buffer/enable", "0");
+        }
+        g_iio_we_enabled = 0;
+    }
+}
+
 static void imu_open(struct imu_handle *h) {
     memset(h, 0, sizeof(*h));
     g_dx = g_dy = 0.0;
@@ -153,8 +220,10 @@ static void imu_open(struct imu_handle *h) {
 
     int pilot_stopped = 0;
     pid_t pilot_pid = find_pilot_state(&pilot_stopped);
-    if (pilot_pid <= 0) return;
-    if (pilot_stopped) {
+    /* libimu.so читает /dev/icm45600_* сам, Pilot для этого не нужен; но после
+     * энергосбережения буферы IIO выключены — включаем их здесь и гасим на выходе. */
+    iio_enable(1);
+    if (pilot_pid > 0 && pilot_stopped) {
         if (kill(pilot_pid, SIGCONT) != 0) return;
         h->resumed_pilot = pilot_pid;
         usleep(80000);
@@ -188,6 +257,7 @@ static void imu_close(struct imu_handle *h) {
     if (h->stop) h->stop();
     if (h->lib) dlclose(h->lib);
     if (h->resumed_pilot > 0) kill(h->resumed_pilot, SIGSTOP);
+    iio_enable(0);
     memset(h, 0, sizeof(*h));
 }
 
