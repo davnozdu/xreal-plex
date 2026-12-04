@@ -550,6 +550,8 @@ start_player:
         if (!xtorr) unlink(SESSION_FILE);
     }
     if (screen_open() != 0) { quit_all = 1; return finished; }   /* no screen: leave cleanly */
+    /* Playback time is not menu inactivity. Start a fresh timeout on return. */
+    last_key = now_ms();
     alt_down_at = mode_down_at = 0;   /* the player had the buttons: a release now has no press */
     alt_taps = 0;
     pending_count = 0;
@@ -634,29 +636,18 @@ static int details_screen(const struct plex_item *it) {
                 char next[16] = "";
                 if (finished && u->info.item.kind == PK_EPISODE && plex_option("AUTOPLAY") &&
                     plex_next_episode(&u->info.item, next, sizeof(next)) == 0) {
-                    /* a few seconds to cancel with 2x ALT */
                     struct plex_details nd;
-                    if (plex_details(next, &nd) != 0) break;
-                    char line[200];
-                    snprintf(line, sizeof(line), "Next: %s", nd.heading);
-                    int cancel = 0;
-                    for (int left = 5; left > 0 && !cancel; left--) {
-                        char sub[64];
-                        snprintf(sub, sizeof(sub), "Starts in %d s.  2x ALT stays here.", left);
-                        ui_draw_message(&display, line, sub);
-                        osd_present(&display);
-                        int64_t until = now_ms() + 1000;
-                        while (now_ms() < until) {
-                            int e = next_event((int)(until - now_ms()));
-                            if (e == EV_BACK || e == EV_IDLE || e == EV_HOME) { cancel = 1; break; }
-                            if (e == EV_OK) { left = 1; break; }
-                        }
+                    if (plex_details(next, &nd) != 0) {
+                        go_home = 1;
+                        break;
                     }
-                    if (cancel) break;
                     u->info = nd;
                     start = nd.item.offset_ms > 0 && nd.item.offset_ms < nd.item.duration_ms - 60000 ? nd.item.offset_ms : 0;
                     continue;
                 }
+                if (finished && u->info.item.kind == PK_EPISODE &&
+                    !plex_is_youtube() && !plex_is_xtorr() && !plex_is_iptv())
+                    go_home = 1;
                 break;
             }
             /* the player was closed: back to the page the film was chosen on */
