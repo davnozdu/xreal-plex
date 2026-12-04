@@ -638,6 +638,20 @@ static void reload_top(struct ui_state *s) {
     lv->cursor = cursor < lv->list.count ? cursor : (lv->list.count ? lv->list.count - 1 : 0);
 }
 
+/* Continue Watching is a server-generated hub. Keep its cached page in sync
+ * after playback, even when the episode was opened from a nested season page. */
+static void refresh_continue(struct ui_state *s) {
+    ui_forget_tab(s, 0);
+    if (s->tab != 0) return;
+    struct ui_level *home = &s->levels[0];
+    char path[sizeof home->list.path];
+    snprintf(path, sizeof(path), "%s", s->tabs[0].path);
+    plex_list_free(&home->list);
+    plex_list_reset(&home->list, path);
+    home->cursor = 0;
+    (void)plex_list_more(&home->list, 60);
+}
+
 static int message_screen(const char *title, const char *lines) {
     for (;;) {
         ui_draw_message(&display, title, lines);
@@ -929,8 +943,8 @@ connected:
                             if (!strcmp(top->list.items[i].rating_key, details.info.item.rating_key)) top->cursor = i;
                     }
                 } else if (r == 1) {
-                    ui_forget_tab(&s, 0);   /* Continue changed */
-                    reload_top(&s);
+                    refresh_continue(&s);
+                    if (s.depth > 0) reload_top(&s);
                     if (s.tab == 0 && s.depth == 0 && s.levels[0].list.count == 0) s.focus = FOCUS_TABS;
                 }
             } else {
