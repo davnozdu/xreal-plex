@@ -931,6 +931,18 @@ connected:
             else if (s.depth == 0) s.focus = FOCUS_TABS;
         } else if (ev == EV_OK && lv->list.count > 0) {
             struct plex_item it = lv->list.items[lv->cursor];
+            if (plex_is_youtube() && !strncmp(it.key, "/settings/toggle?", 17)) {
+                struct plex_list updated = {0};
+                plex_list_reset(&updated, it.key);
+                if (plex_list_more(&updated, 24) >= 0) {
+                    int cursor = lv->cursor;
+                    plex_list_free(&lv->list);
+                    lv->list = updated;
+                    snprintf(lv->list.path, sizeof(lv->list.path), "/settings");
+                    lv->cursor = cursor < lv->list.count ? cursor : 0;
+                } else plex_list_free(&updated);
+                continue;
+            }
             int xtorr = plex_is_xtorr();
             if (xtorr && it.kind == PK_SHOW) {
                 if (details_screen(&it) != 3 || quit_all) {
