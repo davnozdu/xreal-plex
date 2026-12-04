@@ -244,12 +244,14 @@ static pid_t find_pilot(void) {
 }
 
 static void pilot_continue(void) {
-    if (pilot_pid > 0) kill(pilot_pid, SIGCONT);
+    /* Playback can unload Pilot while the portal is suspended; never signal a
+     * different process if the saved PID has since been reused. */
+    if (pilot_pid > 0 && find_pilot() == pilot_pid) kill(pilot_pid, SIGCONT);
     pilot_pid = 0;
 }
 
 static void on_fatal(int sig) {
-    if (pilot_pid > 0) kill(pilot_pid, SIGCONT);
+    if (pilot_pid > 0 && find_pilot() == pilot_pid) kill(pilot_pid, SIGCONT);
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -638,18 +640,25 @@ static void reload_top(struct ui_state *s) {
     lv->cursor = cursor < lv->list.count ? cursor : (lv->list.count ? lv->list.count - 1 : 0);
 }
 
-/* Continue Watching is a server-generated hub. Keep its cached page in sync
- * after playback, even when the episode was opened from a nested season page. */
-static void refresh_continue(struct ui_state *s) {
-    ui_forget_tab(s, 0);
-    if (s->tab != 0) return;
+/* Refresh Plex Continue Watching or the active YouTube/IPTV page after playback. */
+static void refresh_after_playback(struct ui_state *s) {
+    int mode_page = plex_is_youtube() || plex_is_iptv();
+    int tab = mode_page ? s->tab : 0;
+    ui_forget_tab(s, tab);
+    if (s->tab != tab) return;
     struct ui_level *home = &s->levels[0];
     char path[sizeof home->list.path];
-    snprintf(path, sizeof(path), "%s", s->tabs[0].path);
+    snprintf(path, sizeof(path), "%s", mode_page ? home->list.path : s->tabs[tab].path);
+    if (!path[0] || path[0] == '@') return;
+    struct plex_list fresh = {0};
+    plex_list_reset(&fresh, path);
+    if (plex_list_more(&fresh, 60) < 0) {
+        plex_list_free(&fresh);
+        return;
+    }
     plex_list_free(&home->list);
-    plex_list_reset(&home->list, path);
+    home->list = fresh;
     home->cursor = 0;
-    (void)plex_list_more(&home->list, 60);
 }
 
 static int message_screen(const char *title, const char *lines) {
@@ -943,7 +952,7 @@ connected:
                             if (!strcmp(top->list.items[i].rating_key, details.info.item.rating_key)) top->cursor = i;
                     }
                 } else if (r == 1) {
-                    refresh_continue(&s);
+                    refresh_after_playback(&s);
                     if (s.depth > 0) reload_top(&s);
                     if (s.tab == 0 && s.depth == 0 && s.levels[0].list.count == 0) s.focus = FOCUS_TABS;
                 }

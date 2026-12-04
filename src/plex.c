@@ -861,6 +861,9 @@ void plex_list_free(struct plex_list *l) {
 
 int plex_list_more(struct plex_list *l, int size) {
     if (l->total >= 0 && l->count >= l->total) return 0;
+    int empty_youtube_pages = 0;
+again:
+    ;
     char path[920];
     if (yt_mode) {
         /* YouTube pages by "next" handles, not by offsets */
@@ -870,6 +873,8 @@ int plex_list_more(struct plex_list *l, int size) {
         snprintf(path, sizeof(path), "%s%cX-Plex-Container-Start=%d&X-Plex-Container-Size=%d",
                  l->path, strchr(l->path, '?') ? '&' : '?', l->count, size);
     }
+    char requested[sizeof(path)];
+    copy(requested, sizeof(requested), path);
     struct http_reply r;
     if (api_get(path, &r, xtorr_mode ? 20000 : 10000) != 0) return -1;
     int depth = 0, added = 0;
@@ -903,6 +908,11 @@ int plex_list_more(struct plex_list *l, int size) {
     free(r.body);
     if (yt_mode && !l->next[0]) l->total = l->count;
     if (l->total == -2) l->total = added < size ? l->count : -1;
+    /* Shorts are deliberately hidden. If a whole YouTube page contains only
+     * Shorts, continue until a playable card appears instead of showing an
+     * empty tab with no way for the user to request the next page. */
+    if (yt_mode && added == 0 && l->next[0] && strcmp(l->next, requested) && ++empty_youtube_pages < 8)
+        goto again;
     return added;
 }
 
@@ -1030,7 +1040,9 @@ int plex_image(const char *thumb, int w, int h, char *out, size_t out_size) {
     snprintf(out, out_size, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
     if (access(out, R_OK) == 0) return 0;
     char enc[700], path[800];
-    if (yt_mode) {
+    if (iptv_mode) {
+        snprintf(path, sizeof(path), "%s?w=%d&h=%d", thumb, w, h);
+    } else if (yt_mode) {
         snprintf(path, sizeof(path), "%s&w=%d&h=%d", thumb, w, h);
     } else {
         url_encode(enc, sizeof(enc), thumb);
@@ -1391,7 +1403,9 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
         if (!thumbs[i][0]) { files[i][0] = '\0'; continue; }
         if (access(files[i], R_OK) == 0) { got++; continue; }
         char enc[700], target[800];
-        if (yt_mode) {
+        if (iptv_mode) {
+            snprintf(target, sizeof(target), "%s?w=%d&h=%d", thumbs[i], w, h);
+        } else if (yt_mode) {
             snprintf(target, sizeof(target), "%s&w=%d&h=%d", thumbs[i], w, h);
         } else {
             url_encode(enc, sizeof(enc), thumbs[i]);
@@ -1427,7 +1441,8 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
             } else {
                 if (j->used + 8192 > j->cap) {
                     j->cap = j->cap ? j->cap * 2 : 65536;
-                    char *nb = j->cap <= (1 << 21) ? realloc(j->buf, j->cap) : NULL;
+                    size_t max_cap = iptv_mode ? 600 * 1024 : (1 << 21);
+                    char *nb = j->cap <= max_cap ? realloc(j->buf, j->cap) : NULL;
                     if (!nb) done = -1; else j->buf = nb;
                 }
                 if (!done) {

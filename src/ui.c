@@ -125,6 +125,12 @@ static uint16_t *decode(const char *path, int dw, int dh) {
     int len = 0;
     unsigned char *buf = read_file(path, &len);
     if (!buf) return NULL;
+    int iw = 0, ih = 0, ic = 0;
+    if (len <= 0 || !stbi_info_from_memory(buf, len, &iw, &ih, &ic) || iw <= 0 || ih <= 0 ||
+        iw > 4096 || ih > 4096 || (int64_t)iw * ih > 8 * 1024 * 1024) {
+        free(buf);
+        return NULL;
+    }
     int w = 0, h = 0, comp = 0;
     unsigned char *rgb = stbi_load_from_memory(buf, len, &w, &h, &comp, 3);
     free(buf);
@@ -134,18 +140,28 @@ static uint16_t *decode(const char *path, int dw, int dh) {
     }
     uint16_t *out = malloc((size_t)dw * (size_t)dh * 2);
     if (out) {
+        if (plex_is_iptv()) for (int i = 0; i < dw * dh; i++) out[i] = 0x2104;
         int sw = w, sh = h;
-        if ((long)w * dh > (long)h * dw) sw = (int)((long)h * dw / dh);
-        else sh = (int)((long)w * dh / dw);
+        if (plex_is_iptv()) {
+            if ((long)w * dh > (long)h * dw) sh = (int)((long)w * dh / dw);
+            else sw = (int)((long)h * dw / dh);
+        } else {
+            if ((long)w * dh > (long)h * dw) sw = (int)((long)h * dw / dh);
+            else sh = (int)((long)w * dh / dw);
+        }
         if (sw < 1) sw = 1;
         if (sh < 1) sh = 1;
         int ox = (w - sw) / 2, oy = (h - sh) / 2;
-        for (int y = 0; y < dh; y++) {
-            int sy = oy + (int)((long)y * sh / dh);
+        int dx = plex_is_iptv() ? (dw - (int)((long)sw * dw / w)) / 2 : 0;
+        int dy = plex_is_iptv() ? (dh - (int)((long)sh * dh / h)) / 2 : 0;
+        int rw = plex_is_iptv() ? dw - 2 * dx : dw;
+        int rh = plex_is_iptv() ? dh - 2 * dy : dh;
+        for (int y = 0; y < rh; y++) {
+            int sy = oy + (int)((long)y * sh / rh);
             const unsigned char *row = rgb + (size_t)sy * (size_t)w * 3;
-            for (int x = 0; x < dw; x++) {
-                const unsigned char *p = row + (size_t)(ox + (int)((long)x * sw / dw)) * 3;
-                out[(size_t)y * dw + x] = (uint16_t)(((p[0] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[2] >> 3));
+            for (int x = 0; x < rw; x++) {
+                const unsigned char *p = row + (size_t)(ox + (int)((long)x * sw / rw)) * 3;
+                out[(size_t)(y + dy) * dw + x + dx] = (uint16_t)(((p[0] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[2] >> 3));
             }
         }
     }
