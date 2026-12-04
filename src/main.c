@@ -405,6 +405,7 @@ start_player:
     int st_fds[2] = {-1, -1}, ctl_fds[2] = {-1, -1};
     if (pipe(st_fds) != 0) st_fds[0] = st_fds[1] = -1;
     if (pipe(ctl_fds) != 0) ctl_fds[0] = ctl_fds[1] = -1;
+    if (st_fds[0] >= 0) fcntl(st_fds[0], F_SETFL, fcntl(st_fds[0], F_GETFL, 0) | O_NONBLOCK);
     if (st_fds[1] >= 0) fcntl(st_fds[1], F_SETFL, fcntl(st_fds[1], F_GETFL, 0) | O_NONBLOCK);
     if (ctl_fds[0] >= 0) fcntl(ctl_fds[0], F_SETFL, fcntl(ctl_fds[0], F_GETFL, 0) | O_NONBLOCK);
     pid_t pid = fork();
@@ -459,7 +460,7 @@ start_player:
                     ssize_t n;
                     while ((n = read(fd, &s, sizeof(s))) == (ssize_t)sizeof(s)) {
                         if (s.phase < 0) continue;   /* audio track info */
-                        if (s.position_ms > 0) st.position_ms = s.position_ms;
+                        if (s.position_ms >= 0) st.position_ms = s.position_ms;
                         if (s.duration_ms > 0) st.duration_ms = s.duration_ms;
                         st.phase = s.phase;
                         st.reserved = s.reserved;
