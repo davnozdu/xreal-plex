@@ -1609,18 +1609,26 @@ int plex_yt_signin_poll(void) {
     return 0;
 }
 
-int plex_yt_play_url(const char *video_id, char *url, size_t size, char *audio, size_t audio_size) {
+int plex_yt_play_url(const char *video_id, char *url, size_t size, char *audio, size_t audio_size, struct plex_details *details) {
     char path[64], v[200] = "", a[200] = "";
     snprintf(path, sizeof(path), "/play/%s%s", video_id, low_memory ? "?max=720" : "");
     struct http_reply r;
     if (api_get(path, &r, 60000) != 0) return -1;
+    details->skip_count = 0;
     struct tag t;
-    for (const char *p = r.body; (p = next_tag(p, &t));)
+    for (const char *p = r.body; (p = next_tag(p, &t));) {
+        if (!t.closing && !strcmp(t.name, "Skip") && details->skip_count < 64) {
+            int64_t start = attr_ll(&t, "start"), end = attr_ll(&t, "end");
+            if (start >= 0 && end > start) {
+                details->skips[details->skip_count].start = start;
+                details->skips[details->skip_count++].end = end;
+            }
+        }
         if (!t.closing && !strcmp(t.name, "Play")) {
             attr(&t, "video", v, sizeof(v));
             attr(&t, "audio", a, sizeof(a));
-            break;
         }
+    }
     free(r.body);
     if (!v[0]) return -1;
     snprintf(url, size, "%s%s", plex_server(), v);
@@ -1636,6 +1644,10 @@ void plex_yt_details(const struct plex_item *it, struct plex_details *d) {
     copy(d->heading, sizeof(d->heading), it->title);
     copy(d->info, sizeof(d->info), it->sub);
     copy(d->summary, sizeof(d->summary), it->summary);
+    char path[80];
+    snprintf(path, sizeof(path), "/prepare/%s", it->rating_key);
+    struct http_reply reply;
+    if (api_get(path, &reply, 1000) == 0) free(reply.body);
 }
 
 static int put_part(const char *part, const char *query) {

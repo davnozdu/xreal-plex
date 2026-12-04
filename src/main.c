@@ -379,7 +379,7 @@ static int play(struct ui_details *u, int64_t start_ms) {
         goto start_player;
     }
     if (yt) {
-        if (plex_yt_play_url(it->rating_key, url, sizeof(url), audio_url, sizeof(audio_url)) != 0) {
+        if (plex_yt_play_url(it->rating_key, url, sizeof(url), audio_url, sizeof(audio_url), &u->info) != 0) {
             plex_log("youtube: no stream for %s", it->rating_key);
             return 0;
         }
@@ -449,7 +449,7 @@ start_player:
     int fd = st_fds[0], ctl = ctl_fds[1];
 
     struct player_status st = {.position_ms = start_ms, .duration_ms = it->duration_ms};
-    int64_t last_report = 0;
+    int64_t last_report = 0, sponsor_seek_until = 0;
     int last_phase = -1, status = 0, intro_done = start_ms >= info->intro_end, finished = 0;
     if (pid > 0) {
         for (;;) {
@@ -472,6 +472,22 @@ start_player:
             }
             if (waitpid(pid, &status, WNOHANG) == pid) { pid = -1; break; }
             int64_t pos = st.position_ms;
+            if (yt && st.phase == PHASE_PLAYING && now_ms() >= sponsor_seek_until) {
+                int64_t target = pos;
+                /* Merge touching/overlapping ranges to avoid repeated seeks. */
+                for (int pass = 0; pass < info->skip_count; pass++) {
+                    int64_t previous = target;
+                    for (int i = 0; i < info->skip_count; i++)
+                        if (target >= info->skips[i].start && target < info->skips[i].end)
+                            target = info->skips[i].end;
+                    if (target == previous) break;
+                }
+                if (target > pos) {
+                    plex_log("SponsorBlock skip %lld -> %lld", (long long)pos, (long long)target);
+                    send_cmd(ctl, CMD_SEEK, target);
+                    sponsor_seek_until = now_ms() + 3000;
+                }
+            }
             /* skip the intro once, as soon as playback is inside it */
             if (!intro_done && plex_option("SKIP_INTRO") && info->intro_start >= 0 && st.phase == PHASE_PLAYING &&
                 pos >= info->intro_start && pos < info->intro_end - 2000) {
