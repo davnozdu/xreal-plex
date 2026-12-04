@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -23,7 +24,7 @@
 #include <unistd.h>
 
 #ifndef PLEX_LOG
-#define PLEX_LOG "/usrdata/opt/var/log/plex.log"
+#define PLEX_LOG PLEX_CACHE "/plex.log"
 #endif
 
 #define MAX_URLS 8
@@ -72,6 +73,9 @@ static void copy(char *dst, size_t size, const char *src);
 void plex_new_session(char out[33]);
 
 void plex_log(const char *fmt, ...) {
+    (void)mkdir(PLEX_CACHE, 0755);
+    struct stat st;
+    if (stat(PLEX_LOG, &st) == 0 && st.st_size > 1024 * 1024) (void)unlink(PLEX_LOG);
     FILE *f = fopen(PLEX_LOG, "a");
     if (!f) return;
     struct timespec ts;
@@ -167,6 +171,14 @@ static int save_conf(void) {
     for (int i = 0; i < url_count; i++) fprintf(f, "URL=%s\n", urls[i]);
     int ok = fclose(f) == 0;
     return ok && rename(tmp, PLEX_CONF) == 0 ? 0 : -1;
+}
+
+int plex_set_skip_intro(int enabled) {
+    int previous = skip_intro;
+    skip_intro = enabled != 0;
+    if (save_conf() == 0) return 0;
+    skip_intro = previous;
+    return -1;
 }
 
 int plex_has_token(void) { return token[0] != 0; }
@@ -812,7 +824,7 @@ int plex_tabs(struct plex_tab *tabs, int max) {
     struct http_reply r;
     if (api_get("/library/sections", &r, 6000) == 0) {
         struct tag t;
-        for (const char *p = r.body; n < max - 1 && (p = next_tag(p, &t));) {
+        for (const char *p = r.body; n < max - 4 && (p = next_tag(p, &t));) {
             if (t.closing || strcmp(t.name, "Directory")) continue;
             char type[16], key[16];
             attr(&t, "type", type, sizeof(type));
@@ -826,7 +838,7 @@ int plex_tabs(struct plex_tab *tabs, int max) {
     } else {
         return -1;
     }
-    if (!xtorr_mode && n < max - 1) {
+    if (!xtorr_mode && n < max - 3) {
         copy(tabs[n].title, sizeof(tabs[n].title), "Recently added");
         copy(tabs[n].path, sizeof(tabs[n].path), "/library/recentlyAdded");
         n++;
@@ -834,6 +846,11 @@ int plex_tabs(struct plex_tab *tabs, int max) {
     if (n < max) {
         copy(tabs[n].title, sizeof(tabs[n].title), "Search");
         copy(tabs[n].path, sizeof(tabs[n].path), "@search");
+        n++;
+    }
+    if (n < max) {
+        copy(tabs[n].title, sizeof(tabs[n].title), "Настройки");
+        copy(tabs[n].path, sizeof(tabs[n].path), "@settings");
         n++;
     }
     return n;
@@ -1368,14 +1385,26 @@ int plex_next_episode(const struct plex_item *ep, char *rating_key, size_t size)
     plex_list_reset(&l, path);
     while (plex_list_more(&l, 100) > 0) {}
     char next_season[96] = "";
-    for (int i = 0; i < l.count; i++)
-        if (l.items[i].kind == PK_SEASON && l.items[i].index == season + 1) { copy(next_season, sizeof(next_season), l.items[i].key); break; }
+    long next_index = LONG_MAX;
+    for (int i = 0; i < l.count; i++) {
+        if (l.items[i].kind == PK_SEASON && l.items[i].index > season && l.items[i].index < next_index) {
+            next_index = l.items[i].index;
+            copy(next_season, sizeof(next_season), l.items[i].key);
+        }
+    }
     plex_list_free(&l);
     if (!next_season[0]) return -1;
     memset(&l, 0, sizeof(l));
     plex_list_reset(&l, next_season);
-    plex_list_more(&l, 5);
-    if (l.count > 0) { copy(rating_key, size, l.items[0].rating_key); found = 0; }
+    plex_list_more(&l, 100);
+    long first_episode = LONG_MAX;
+    for (int i = 0; i < l.count; i++) {
+        if (l.items[i].kind == PK_EPISODE && l.items[i].index < first_episode) {
+            first_episode = l.items[i].index;
+            copy(rating_key, size, l.items[i].rating_key);
+            found = 0;
+        }
+    }
     plex_list_free(&l);
     return found;
 }

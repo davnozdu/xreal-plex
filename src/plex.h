@@ -79,6 +79,7 @@ int plex_next_episode(const struct plex_item *episode, char *rating_key, size_t 
 /* fetches several posters at once into the cache; files[i][0] == 0 when one failed */
 int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[200]);
 int plex_option(const char *name);
+int plex_set_skip_intro(int enabled);   /* persist the per-device Plex setting */
 
 /* YouTube / Torsher modes: the same client against xreal-bridge (port 27200) */
 void plex_set_youtube(int on);

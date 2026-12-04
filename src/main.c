@@ -5,7 +5,7 @@
  *
  * The launcher starts it as an app (packages/plex/app.conf) and gets the display
  * back when it exits. Playback runs xreal_miniplay on a Plex HLS stream (H.264 <= 1080p,
- * AAC stereo), reports the position to Plex every 10 s and on exit (resume points,
+ * AAC stereo), reports the position to Plex every 60 s and on pause/seek/exit (resume points,
  * "watched" marks), then returns to the same page. */
 
 #include "kbd.h"
@@ -22,12 +22,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define PLAYER_BIN "/usrdata/opt/packages/player/xreal_miniplay"
-#define PLAYER_LOG "/usrdata/opt/var/log/plex-player.log"
+#define PLAYER_LOG PLEX_CACHE "/player.log"
+#define POSITION_SYNC_MS 60000
 #define DOUBLE_TAP_MS 400
 #define IDLE_EXIT_MS (10 * 60 * 1000)
 
@@ -402,6 +404,7 @@ start_player:
     osd_present(&display);
     screen_close();
 
+    (void)mkdir(PLEX_CACHE, 0755);
     int st_fds[2] = {-1, -1}, ctl_fds[2] = {-1, -1};
     if (pipe(st_fds) != 0) st_fds[0] = st_fds[1] = -1;
     if (pipe(ctl_fds) != 0) ctl_fds[0] = ctl_fds[1] = -1;
@@ -435,6 +438,19 @@ start_player:
                   "--status-fd", status, "--control-fd", control, url, (char *)NULL);
             _exit(127);
         }
+        if (!plex_option("SKIP_INTRO") && info->intro_start >= 0 && info->intro_end > info->intro_start) {
+            char intro_start[24], intro_end[24];
+            snprintf(intro_start, sizeof(intro_start), "%lld", (long long)info->intro_start);
+            snprintf(intro_end, sizeof(intro_end), "%lld", (long long)info->intro_end);
+            if (st_fds[1] >= 0 && ctl_fds[0] >= 0 && audio_url[0])
+                execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, "--status-fd", status,
+                      "--control-fd", control, "--intro-start-ms", intro_start, "--intro-end-ms", intro_end,
+                      "--audio-url", audio_url, url, (char *)NULL);
+            if (st_fds[1] >= 0 && ctl_fds[0] >= 0)
+                execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, "--status-fd", status,
+                      "--control-fd", control, "--intro-start-ms", intro_start, "--intro-end-ms", intro_end,
+                      url, (char *)NULL);
+        }
         if (st_fds[1] >= 0 && ctl_fds[0] >= 0 && audio_url[0])   /* separate audio (YouTube via yt-dlp) */
             execl(PLAYER_BIN, "xreal_miniplay", "--hwdecode", "--start-ms", start, "--status-fd", status,
                   "--control-fd", control, "--audio-url", audio_url, url, (char *)NULL);
@@ -449,7 +465,7 @@ start_player:
     int fd = st_fds[0], ctl = ctl_fds[1];
 
     struct player_status st = {.position_ms = start_ms, .duration_ms = it->duration_ms};
-    int64_t last_report = 0, sponsor_seek_until = 0;
+    int64_t last_report = 0, last_status_position = start_ms, sponsor_seek_until = 0;
     int last_phase = -1, status = 0, intro_done = start_ms >= info->intro_end, finished = 0;
     if (pid > 0) {
         for (;;) {
@@ -472,6 +488,9 @@ start_player:
             }
             if (waitpid(pid, &status, WNOHANG) == pid) { pid = -1; break; }
             int64_t pos = st.position_ms;
+            int64_t position_delta = pos - last_status_position;
+            int position_jump = position_delta > 5000 || position_delta < -5000;
+            last_status_position = pos;
             if (yt && st.phase == PHASE_PLAYING && now_ms() >= sponsor_seek_until) {
                 int64_t target = pos;
                 /* Merge touching/overlapping ranges to avoid repeated seeks. */
@@ -506,7 +525,7 @@ start_player:
             if (st.phase == PHASE_ENDED) finished = 1;
             int64_t now = now_ms();
             int phase = st.phase == PHASE_PAUSED ? PHASE_PAUSED : PHASE_PLAYING;
-            if (pos > 0 && (now - last_report > 10000 || phase != last_phase)) {
+            if (pos > 0 && (now - last_report >= POSITION_SYNC_MS || phase != last_phase || position_jump)) {
                 plex_timeline(it->rating_key, phase == PHASE_PAUSED ? "paused" : "playing", pos, st.duration_ms, session);
                 last_report = now;
                 last_phase = phase;
@@ -660,12 +679,14 @@ static void reload_top(struct ui_state *s) {
 /* Refresh Plex Continue Watching or the active YouTube/IPTV page after playback. */
 static void refresh_after_playback(struct ui_state *s) {
     int mode_page = plex_is_youtube() || plex_is_iptv();
-    int tab = mode_page ? s->tab : 0;
+    int tab = s->tab;
+    /* Plex playback changes both Continue Watching and, when selected, the
+     * recently-added/library page. Drop an off-screen Continue cache as well. */
+    if (!mode_page && tab != 0) ui_forget_tab(s, 0);
     ui_forget_tab(s, tab);
-    if (s->tab != tab) return;
     struct ui_level *home = &s->levels[0];
     char path[sizeof home->list.path];
-    snprintf(path, sizeof(path), "%s", mode_page ? home->list.path : s->tabs[tab].path);
+    snprintf(path, sizeof(path), "%s", home->list.path);
     if (!path[0] || path[0] == '@') return;
     struct plex_list fresh = {0};
     plex_list_reset(&fresh, path);
@@ -868,7 +889,7 @@ connected:
                 s.depth = 0;
                 s.tab = tab;
                 s.levels[0].cursor = 0;
-                if (!strcmp(s.tabs[tab].path, "@search")) {
+                if (!strcmp(s.tabs[tab].path, "@search") || !strcmp(s.tabs[tab].path, "@settings")) {
                     tab_pending = -1;
                     s.message = "Press ALT or center to open keyboard";
                 } else if (s.tab_lists[tab].count > 0) {
@@ -884,6 +905,9 @@ connected:
                     tab_pending = tab;
                     tab_load_at = now_ms() + 350;
                 }
+            } else if (ev == EV_OK && !strcmp(s.tabs[s.tab].path, "@settings")) {
+                if (plex_set_skip_intro(!plex_option("SKIP_INTRO")) == 0) s.message = NULL;
+                else s.message = "Не удалось сохранить настройку";
             } else if (ev == EV_OK && !strcmp(s.tabs[s.tab].path, "@search")) {
                 static char last_query[128] = "";
                 tab_pending = -1;

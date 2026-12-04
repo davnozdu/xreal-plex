@@ -2,6 +2,7 @@
  * Only the temple buttons drive it, so everything is a single linear cursor. */
 
 #include "ui.h"
+#include "plex.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -335,6 +336,12 @@ void ui_draw_browser(struct osd *d, struct ui_state *s) {
 
     if (s->message) {
         osd_text(d, 120, 400, s->message, 2, 100);
+    } else if (!strcmp(s->tabs[s->tab].path, "@settings")) {
+        osd_text(d, 120, 180, "НАСТРОЙКИ PLEX", 3, 100);
+        osd_text(d, 120, 260, plex_option("SKIP_INTRO")
+                 ? "Автопропуск заставок: ВКЛЮЧЕН"
+                 : "Автопропуск заставок: ВЫКЛЮЧЕН", 2, 100);
+        osd_text(d, 120, 330, "Нажмите OK, чтобы переключить", 1, 70);
     } else if (lv->list.count == 0) {
         const char *empty = plex_is_xtorr() && s->depth > 0 ? "Подходящих раздач пока нет." : "Nothing here";
         osd_text(d, 120, 400, empty, 2, 55);
