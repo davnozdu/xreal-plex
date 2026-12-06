@@ -341,7 +341,7 @@ static int cancel_torrent_wait(void) {
 static int play(struct ui_details *u, int64_t start_ms) {
     const struct plex_item *it = &u->info.item;
     const struct plex_details *info = &u->info;
-    char session[33], url[3072], audio_url[512] = "";
+    char session[33], url[4096], audio_url[512] = "";
     plex_new_session(session);
     /* a DP picture coming in keeps pool 6 busy (pilot-off.sh leaves it then): 720p fits */
     {
@@ -429,6 +429,18 @@ start_player:
         }
         if (helper > 0) (void)waitpid(helper, NULL, 0);
         setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
+        /* Pick up the private Cortex-A53 FFmpeg 6.1.2 build (for fast HEVC/VP9/Opus). */
+        {
+            FILE *pf = fopen("/usrdata/opt/ffmpeg60/preload", "r");
+            if (pf) {
+                char preload[512] = "";
+                if (fgets(preload, sizeof(preload), pf)) {
+                    preload[strcspn(preload, "\r\n")] = '\0';
+                    if (preload[0]) setenv("LD_PRELOAD", preload, 1);
+                }
+                fclose(pf);
+            }
+        }
         char start[24], status[16], control[16];
         snprintf(start, sizeof(start), "%lld", (long long)start_ms);
         snprintf(status, sizeof(status), "%d", st_fds[1]);

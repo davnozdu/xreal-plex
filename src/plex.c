@@ -1096,14 +1096,17 @@ void plex_new_session(char out[33]) {
     out[32] = '\0';
 }
 
-/* What the glasses can play: HLS (MPEG-TS) with H.264 8-bit up to 1080p and AAC stereo.
+/* What the glasses can play: HLS (MPEG-TS) with H.264 or HEVC (x265) 8-bit up to 1080p and AAC stereo.
  * Plex copies a stream that already fits (direct stream) and converts the rest. */
 static const char PROFILE[] =
-    "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)"
+    "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264,hevc&audioCodec=aac)"
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.width&value=1920)"
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.height&value=1080)"
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.bitDepth&value=8)"
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.level&value=42)"
+    "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.width&value=1920)"
+    "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value=1080)"
+    "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=8)"
     "+add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&name=audio.channels&value=2)";
 
 static void stream_query(char *out, size_t size, const char *rating_key, const char *session);
@@ -1114,10 +1117,10 @@ int plex_prepare_stream(const char *rating_key, const char *session) {
      * решение для сессии не нужно и стоило бы лишнего запроса */
     if ((rating_key[0] == 'x' || rating_key[0] == 'h') && rating_key[1] >= '0' && rating_key[1] <= '9')
         return 0;
-    char *path = malloc(3200);
+    char *path = malloc(4096);
     if (!path) return -1;
     memcpy(path, "/video/:/transcode/universal/decision?", 39);
-    stream_query(path + 38, 3200 - 38, rating_key, session);
+    stream_query(path + 38, 4096 - 38, rating_key, session);
     struct http_reply r;
     int rc = api_get(path, &r, torsher_mode ? 65000 : 15000);
     free(path);
