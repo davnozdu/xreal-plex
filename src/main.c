@@ -218,6 +218,7 @@ static int screen_open(void) {
     for (int i = 0; i < 10; i++) {
         if (osd_open(&display, 1) == 0) {
             if (rcfd < 0) rcfd = rc_udp_open();
+            kbd_rc_fd = rcfd;   /* the keyboard reads the remote through our socket */
             return 0;
         }
         usleep(200000);
@@ -229,6 +230,7 @@ static int screen_open(void) {
 
 static void screen_close(void) {
     if (rcfd >= 0) { close(rcfd); rcfd = -1; }
+    kbd_rc_fd = -1;
     keys_ungrab(kfd);
     osd_close(&display);
 }
