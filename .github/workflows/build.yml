@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Toolchain (the runner's clang-18 + lld-18) and ARM64 headers
         run: |
@@ -21,7 +23,7 @@ jobs:
       - name: Desktop build of the UI snapshot tool (compile check)
         run: |
           clang-18 -std=gnu17 -O1 -w -Ithird_party/bearssl/inc -Ithird_party/bearssl/src -c $(find third_party/bearssl/src -name '*.c') && ar rcs /tmp/libbearssl.a *.o && rm -f *.o
-          clang-18 -std=gnu17 -Wall -Wextra -Werror -Isrc -Ithird_party/bearssl/inc tools/snap.c src/plex.c src/ui.c src/osd.c /tmp/libbearssl.a -o /tmp/snap
+          clang-18 -std=gnu17 -Wall -Wextra -Werror -Isrc -Ithird_party/xreal-kbd -Ithird_party/bearssl/inc tools/snap.c src/plex.c src/ui.c src/osd.c /tmp/libbearssl.a -o /tmp/snap
 
       - name: Build xreal_plex (ARM64)
         run: |

@@ -12,7 +12,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SOURCES = ['main.c', 'plex.c', 'ui.c', 'osd.c', 'keys.c', 'kbd.c']
+SOURCES = ['main.c', 'plex.c', 'ui.c', 'osd.c', 'keys.c']
+KBD = ROOT / 'third_party/xreal-kbd'   # the shared keyboard (git submodule davnozdu/xreal-kbd)
 LIBDL = {'dlopen', 'dlsym', 'dlerror', 'dlclose'}
 LIBM = {'pow', 'powf', 'ldexp', 'floor', 'floorf', 'ceil', 'ceilf', 'sqrt', 'sqrtf', 'exp', 'expf',
         'log', 'logf', 'fmod', 'fmodf', 'cos', 'cosf', 'sin', 'sinf', 'atan2', 'atan2f', 'frexp'}
@@ -37,7 +38,7 @@ COMMON = ['--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-mcpu=cortex-a53',
           '-fno-stack-protector', f'-I{BEARSSL}/inc',
           # getentropy() is GLIBC_2.25; the stubs version everything as 2.17 -> /dev/urandom
           '-DBR_USE_GETENTROPY=0', '-DBR_USE_URANDOM=1']
-CFLAGS = COMMON + ['-Wall', '-Wextra', '-Werror', f'-DBUILD_EPOCH={int(time.time())}LL']
+CFLAGS = COMMON + [f'-I{ROOT}/src', f'-I{ROOT}/third_party/xreal-kbd', '-Wall', '-Wextra', '-Werror', f'-DBUILD_EPOCH={int(time.time())}LL']
 BEARSSL_FLAGS = COMMON + [f'-I{BEARSSL}/src', '-w']
 
 
@@ -65,7 +66,9 @@ def main():
         crt = td / 'crt_start.c'
         crt.write_text(CRT_START)
         objects = []
-        jobs = [(src, CFLAGS) for src in [crt] + [ROOT / 'src' / s for s in SOURCES]]
+        jobs = [(src, CFLAGS) for src in [crt] + [ROOT / 'src' / s for s in SOURCES] + [KBD / 'kbd.c']]
+        if not (KBD / 'kbd.c').exists():
+            raise SystemExit('third_party/xreal-kbd is empty: git submodule update --init')
         jobs += [(src, BEARSSL_FLAGS) for src in sorted((BEARSSL / 'src').rglob('*.c'))]
         procs = []
         for i, (src, flags) in enumerate(jobs):
