@@ -1522,7 +1522,8 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
 /* youtube.conf (URL=http://nas:27200 lines); without it the Plex server's addresses
  * with port 27200: the service runs on the same NAS */
 static int yt_init(void) {
-    FILE *f = fopen(YT_CONF, "r");
+    const char *yt_conf = getenv("XREAL_YT_CONF");
+    FILE *f = fopen((yt_conf && yt_conf[0]) ? yt_conf : YT_CONF, "r");
     char line[256];
     /* LOCAL= (home network) addresses are tried first, then INTERNET= ones; an old-style URL=
      * counts as local when its host is a private address */
@@ -1539,7 +1540,7 @@ static int yt_init(void) {
             if (!strcmp(line, "LOCAL")) local = 1;
             else if (!strcmp(line, "INTERNET")) local = 0;
             else if (!strcmp(line, "URL"))
-                local = !strncmp(h, "192.168.", 8) || !strncmp(h, "10.", 3) || !strncmp(h, "169.254.", 8) ||
+                local = !strncmp(h, "127.", 4) || !strncmp(h, "192.168.", 8) || !strncmp(h, "10.", 3) || !strncmp(h, "169.254.", 8) ||
                         (!strncmp(h, "172.", 4) && atoi(h + 4) >= 16 && atoi(h + 4) <= 31);
             else continue;
             if (local && url_count < MAX_URLS) { url_local[url_count] = 1; copy(urls[url_count++], sizeof(urls[0]), v); }

@@ -14,6 +14,7 @@
 #include "plex.h"
 #include "ui.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -22,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -45,6 +47,35 @@ enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK, EV_IDLE, EV_HOME };
 
 static struct osd display;
 static int kfd = -1;
+static int rcfd = -1;
+
+#define RC_LOCAL_PORT 8770
+#define RC_MAGIC      0x58524331u /* "XRC1" */
+
+struct rc_packet {
+    uint32_t magic;
+    uint16_t code;
+    uint16_t value;
+};
+
+static int rc_udp_open(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(RC_LOCAL_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 static int alt_taps, quit_all, go_home;
 static int torrent_connecting, connect_x_taps;
 static int64_t connect_x_deadline;
@@ -61,47 +92,58 @@ static int64_t now_ms(void) {
 /* presses read ahead by key_waiting(); releases and SYN are dropped there */
 static int pending[16], pending_count;
 
+static void handle_key_event(uint16_t code, int32_t value) {
+    if (code == KEY_CODE_ALT) {
+        /* a tap counts on release, so a long hold is never also a tap */
+        if (value == 1) {
+            alt_down_at = now_ms();
+        } else if (value == 0 && alt_down_at) {
+            if (now_ms() - alt_down_at < TAP_MAX_MS) {
+                alt_taps++;
+                alt_deadline = now_ms() + DOUBLE_TAP_MS;
+            }
+            alt_down_at = 0;
+        }
+        last_key = now_ms();
+        return;
+    }
+    if (code == KEY_CODE_MODE) {
+        /* centre key (X): a tap is OK on release, a 2 s hold goes to the portal's start */
+        if (value == 1) {
+            mode_down_at = now_ms();
+        } else if (value == 0 && mode_down_at) {
+            int64_t now = now_ms();
+            if (now - mode_down_at < TAP_MAX_MS) {
+                if (torrent_connecting) {
+                    connect_x_taps = now <= connect_x_deadline ? connect_x_taps + 1 : 1;
+                    connect_x_deadline = now + DOUBLE_TAP_MS;
+                } else if (pending_count < 16) {
+                    pending[pending_count++] = EV_OK;
+                }
+            }
+            mode_down_at = 0;
+        }
+        last_key = now_ms();
+        return;
+    }
+    if (value != 1) return;
+    last_key = now_ms();
+    int e = code == KEY_CODE_UP ? EV_NEXT : code == KEY_CODE_DOWN ? EV_PREV : code == KEY_CODE_MODE ? EV_OK : EV_NONE;
+    if (e != EV_NONE && pending_count < 16) pending[pending_count++] = e;
+}
+
 static void pump_keys(void) {
     struct input_event ev;
     while (read(kfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type != EV_KEY) continue;
-        if (ev.code == KEY_CODE_ALT) {
-            /* a tap counts on release, so a long hold is never also a tap */
-            if (ev.value == 1) {
-                alt_down_at = now_ms();
-            } else if (ev.value == 0 && alt_down_at) {
-                if (now_ms() - alt_down_at < TAP_MAX_MS) {
-                    alt_taps++;
-                    alt_deadline = now_ms() + DOUBLE_TAP_MS;
-                }
-                alt_down_at = 0;
-            }
-            last_key = now_ms();
-            continue;
+        handle_key_event(ev.code, ev.value);
+    }
+    if (rcfd >= 0) {
+        struct rc_packet pkt;
+        while (recv(rcfd, &pkt, sizeof(pkt), 0) == (ssize_t)sizeof(pkt)) {
+            if (ntohl(pkt.magic) != RC_MAGIC) continue;
+            handle_key_event(ntohs(pkt.code), (int32_t)ntohs(pkt.value));
         }
-        if (ev.code == KEY_CODE_MODE) {
-            /* centre key (X): a tap is OK on release, a 2 s hold goes to the portal's start */
-            if (ev.value == 1) {
-                mode_down_at = now_ms();
-            } else if (ev.value == 0 && mode_down_at) {
-                int64_t now = now_ms();
-                if (now - mode_down_at < TAP_MAX_MS) {
-                    if (torrent_connecting) {
-                        connect_x_taps = now <= connect_x_deadline ? connect_x_taps + 1 : 1;
-                        connect_x_deadline = now + DOUBLE_TAP_MS;
-                    } else if (pending_count < 16) {
-                        pending[pending_count++] = EV_OK;
-                    }
-                }
-                mode_down_at = 0;
-            }
-            last_key = now_ms();
-            continue;
-        }
-        if (ev.value != 1) continue;
-        last_key = now_ms();
-        int e = ev.code == KEY_CODE_UP ? EV_NEXT : ev.code == KEY_CODE_DOWN ? EV_PREV : ev.code == KEY_CODE_MODE ? EV_OK : EV_NONE;
-        if (e != EV_NONE && pending_count < 16) pending[pending_count++] = e;
     }
 }
 
@@ -155,9 +197,12 @@ static int next_event(int timeout_ms) {
             if (left < wait) wait = left;
         }
         if (wait < 0) wait = 0;
-        struct pollfd p = {.fd = kfd, .events = POLLIN};
-        int ready = poll(&p, 1, wait);
-        if (ready > 0 && (p.revents & POLLIN)) continue;   /* pump_keys() at the top reads it */
+        struct pollfd pfds[2];
+        pfds[0] = (struct pollfd){.fd = kfd, .events = POLLIN};
+        int nfds = 1;
+        if (rcfd >= 0) pfds[nfds++] = (struct pollfd){.fd = rcfd, .events = POLLIN};
+        int ready = poll(pfds, (nfds_t)nfds, wait);
+        if (ready > 0 && ((pfds[0].revents & POLLIN) || (nfds > 1 && (pfds[1].revents & POLLIN)))) continue;
         if (ready > 0) usleep(50000);   /* POLLERR/HUP on event0: never spin on it */
         if (now_ms() >= until) return EV_NONE;
     }
@@ -171,7 +216,10 @@ static int screen_open(void) {
         usleep(100000);
     }
     for (int i = 0; i < 10; i++) {
-        if (osd_open(&display, 1) == 0) return 0;
+        if (osd_open(&display, 1) == 0) {
+            if (rcfd < 0) rcfd = rc_udp_open();
+            return 0;
+        }
         usleep(200000);
     }
     plex_log("display does not open");
@@ -180,6 +228,7 @@ static int screen_open(void) {
 }
 
 static void screen_close(void) {
+    if (rcfd >= 0) { close(rcfd); rcfd = -1; }
     keys_ungrab(kfd);
     osd_close(&display);
 }
@@ -327,9 +376,13 @@ struct player_command {
 };
 enum { CMD_SEEK = 3, CMD_STOP = 5 };
 
-static void send_cmd(int fd, int op, int64_t value) {
-    struct player_command cmd = {.value = value, .operation = op};
+static void send_cmd_tag(int fd, int op, int64_t value, int32_t tag) {
+    struct player_command cmd = {.value = value, .operation = op, .reserved = tag};
     if (fd >= 0) (void)!write(fd, &cmd, sizeof(cmd));
+}
+
+static void send_cmd(int fd, int op, int64_t value) {
+    send_cmd_tag(fd, op, value, 0);
 }
 
 static int cancel_torrent_wait(void) {
@@ -515,7 +568,7 @@ start_player:
                 }
                 if (target > pos) {
                     plex_log("SponsorBlock skip %lld -> %lld", (long long)pos, (long long)target);
-                    send_cmd(ctl, CMD_SEEK, target);
+                    send_cmd_tag(ctl, CMD_SEEK, target, 1);
                     sponsor_seek_until = now_ms() + 3000;
                 }
             }
@@ -523,7 +576,7 @@ start_player:
             if (!intro_done && plex_option("SKIP_INTRO") && info->intro_start >= 0 && st.phase == PHASE_PLAYING &&
                 pos >= info->intro_start && pos < info->intro_end - 2000) {
                 plex_log("skip intro %lld -> %lld", (long long)pos, (long long)info->intro_end);
-                send_cmd(ctl, CMD_SEEK, info->intro_end);
+                send_cmd_tag(ctl, CMD_SEEK, info->intro_end, 2);
                 intro_done = 1;
             }
             /* end credits of an episode: on to the next one */
