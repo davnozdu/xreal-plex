@@ -1,0 +1,42 @@
+name: release
+
+# Tag v* -> build xreal_plex (with the shared keyboard submodule) and publish
+# xreal-plex.tar.gz for github.com/davnozdu/xreal-installer + SHA256SUMS.txt.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Toolchain (clang-18 + lld-18) and ARM64 headers
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq libc6-dev-arm64-cross linux-libc-dev-arm64-cross
+      - name: Build xreal_plex (ARM64)
+        run: |
+          python3 build.py --clang clang-18 --nm llvm-nm-18
+          file dist/xreal_plex
+          readelf -V dist/xreal_plex | grep -o "GLIBC_[0-9.]*" | sort -u
+      - name: Package
+        run: |
+          sh xpkg/make.sh "$GITHUB_REF_NAME" "$PWD/dist/xreal-plex.tar.gz"
+          (cd dist && sha256sum xreal-plex.tar.gz xreal_plex > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          body: |
+            XREAL Plex — клиент Plex для очков XREAL One Pro, плюс пункты меню **YouTube Cloud** (сервис xreal-youtube на NAS) и **Torsher** (через xreal-bridge).
+            Экранная клавиатура (общая davnozdu/xreal-kbd): AirMouse, EN/RU/UK/123, голосовой ввод (долгое +/−, нужен пакет dictation), пульт по UDP.
+            Ставится установщиком [xreal-installer](https://github.com/davnozdu/xreal-installer) (пакет `plex`).
+          files: |
+            dist/xreal-plex.tar.gz
+            dist/xreal_plex
+            dist/SHA256SUMS.txt
