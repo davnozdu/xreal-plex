@@ -1099,14 +1099,11 @@ void plex_new_session(char out[33]) {
 /* What the glasses can play: HLS (MPEG-TS) with H.264 or HEVC (x265) 8-bit up to 1080p and AAC stereo.
  * Plex copies a stream that already fits (direct stream) and converts the rest. */
 static const char PROFILE[] =
-    "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264,hevc&audioCodec=aac)"
+    "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)"
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.width&value=1920)"
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.height&value=1080)"
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.bitDepth&value=8)"
     "+add-limitation(scope=videoCodec&scopeName=h264&type=upperBound&name=video.level&value=42)"
-    "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.width&value=1920)"
-    "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value=1080)"
-    "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=8)"
     "+add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&name=audio.channels&value=2)";
 
 static void stream_query(char *out, size_t size, const char *rating_key, const char *session);
@@ -1176,6 +1173,55 @@ void plex_stream_url(char *out, size_t size, const char *rating_key, const char 
         }
         plex_log("прямой поток %s: адреса нет, падаю на HLS", rating_key);
     }
+    if (!xtorr_mode && !iptv_mode) {
+        /* Plex without transcoding whenever the glasses can decode it as-is: h264 up to
+         * 1080p. Only 4K and foreign codecs (HEVC/AV1/VC-1) go through the transcode. */
+        char path[160];
+        snprintf(path, sizeof path, "/library/metadata/%s", rating_key);
+        struct http_reply r;
+        if (api_get(path, &r, 8000) == 0) {
+            struct tag t;
+            char res[16] = "", vcodec[16] = "", height[16] = "";
+            int direct = 0;
+            for (const char *p = r.body; (p = next_tag(p, &t));) {
+                if (t.closing) continue;
+                if (!strcmp(t.name, "Media")) {
+                    attr(&t, "videoResolution", res, sizeof res);
+                    attr(&t, "videoCodec", vcodec, sizeof vcodec);
+                    attr(&t, "height", height, sizeof height);
+                    long h = strtol(height, NULL, 10);
+                    if (!(h > 0)) {                       /* some agents only give the string */
+                        char *end = NULL;
+                        h = strtol(res, &end, 10);
+                        if (!strcmp(res, "sd")) h = 480;
+                        else if (!(end && *end == 0)) h = 0;   /* "4k" and friends */
+                    }
+                    direct = (!strcmp(vcodec, "h264") || !strcmp(vcodec, "avc")) && h > 0 && h <= 1080;
+                    plex_log("media %s: %s/%s -> %s", rating_key, res, vcodec,
+                             direct ? "direct" : "transcode");
+                    continue;
+                }
+                if (strcmp(t.name, "Part") || !direct) continue;
+                char key[512] = "";
+                attr(&t, "key", key, sizeof key);
+                if (!strncmp(key, "http://", 7) || !strncmp(key, "https://", 8)) {
+                    snprintf(out, size, "%s", key);
+                    free(r.body);
+                    plex_log("direct %s -> %s", rating_key, out);
+                    return;
+                }
+                if (key[0] == '/') {
+                    snprintf(out, size, "%s%s%cX-Plex-Token=%s", plex_server(), key,
+                             strchr(key, '?') ? '&' : '?', token);
+                    free(r.body);
+                    plex_log("direct %s -> %s", rating_key, out);
+                    return;
+                }
+            }
+            free(r.body);
+        }
+        plex_log("no direct for %s, HLS transcode", rating_key);
+    }
     int n = snprintf(out, size, "%s/video/:/transcode/universal/start.m3u8?", plex_server());
     if (n > 0 && (size_t)n < size) stream_query(out + n, size - (size_t)n, rating_key, session);
 }
@@ -1187,7 +1233,7 @@ static void stream_query(char *out, size_t size, const char *rating_key, const c
     url_encode(enc_path, sizeof(enc_path), path);
     snprintf(out, size,
              "path=%s&mediaIndex=0&partIndex=0&protocol=hls"
-             "&fastSeek=1&directPlay=0&directStream=1&directStreamAudio=0&videoQuality=100"
+             "&fastSeek=1&directPlay=0&directStream=0&directStreamAudio=0&videoQuality=100"
              "&maxVideoBitrate=%d&videoResolution=%s&subtitles=burn&audioBoost=100&location=%s"
              "&session=%s&X-Plex-Session-Identifier=%s&X-Plex-Client-Identifier=%s"
              "&X-Plex-Product=XREAL%%20Glasses&X-Plex-Platform=Generic&X-Plex-Device=XREAL%%20One%%20Pro"
