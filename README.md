@@ -1,5 +1,7 @@
 # XREAL Plex
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Клиент Plex для очков XREAL One Pro: фильмы и сериалы с вашего Plex-сервера прямо в очках,
 управление только кнопками очков.
 
@@ -55,3 +57,13 @@ GitHub Actions (`.github/workflows/build.yml`) собирает `xreal_plex` д�
 работает с сервисом [xreal-youtube](https://github.com/davnozdu/xreal-youtube). Адрес сервиса — в
 `/usrdata/opt/var/youtube.conf` (пример: `device/youtube-service.conf`), строки `URL=http://…:27200`.
 Только домашняя сеть.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
