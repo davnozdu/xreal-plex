@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
             char url[3000];
             char session[33];
             plex_new_session(session);
-            if (plex_is_youtube()) printf("yt play %d\n", plex_yt_play_url(it->rating_key, url, sizeof(url), url + 2048, 512));
+            if (plex_is_youtube()) printf("yt play %d\n", plex_yt_play_url(it->rating_key, url, sizeof(url), url + 2048, 512, &u.info));
             else { printf("prepare %d\n", plex_prepare_stream(it->rating_key, session)); plex_stream_url(url, sizeof(url), it->rating_key, session); }
             printf("url %zu chars\n%s\n", strlen(url), url);
         }

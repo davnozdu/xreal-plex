@@ -16,6 +16,7 @@ extern const char *ui_brand, *ui_login_title, *ui_login_site;
 #define UI_POSTER_H ui_poster_h
 void ui_set_torsher(void);
 void ui_set_youtube(void);
+void ui_set_iptv(void);
 
 enum { FOCUS_TABS, FOCUS_GRID };
 

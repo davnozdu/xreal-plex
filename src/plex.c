@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -23,7 +24,7 @@
 #include <unistd.h>
 
 #ifndef PLEX_LOG
-#define PLEX_LOG "/usrdata/opt/var/log/plex.log"
+#define PLEX_LOG PLEX_CACHE "/plex.log"
 #endif
 
 #define MAX_URLS 8
@@ -42,7 +43,9 @@ static int bitrate = 8000;
 static char resolution[16] = "1920x1080";
 static int skip_intro = 1, autoplay = 1;
 static int yt_mode;
-static int torsher_mode;
+static int torsher_mode, xtorr_mode, iptv_mode;
+#define XTORR_SERVER "http://127.0.0.1:8120"
+#define IPTV_SERVER "http://127.0.0.1:8130"
 static int low_memory;   /* DP input on: video memory is short, ask for 720p */
 
 void plex_set_low_memory(int on) { low_memory = on; }
@@ -53,6 +56,11 @@ void plex_set_youtube(int on) { yt_mode = on; }
 void plex_set_torsher(int on) { torsher_mode = on; }
 int plex_is_youtube(void) { return yt_mode; }
 int plex_is_torsher(void) { return torsher_mode; }
+void plex_set_xtorr(void) { xtorr_mode = 1; }
+int plex_is_xtorr(void) { return xtorr_mode; }
+void plex_set_iptv(void) { iptv_mode = 1; }
+int plex_is_iptv(void) { return iptv_mode; }
+
 
 int plex_option(const char *name) {
     if (!strcmp(name, "SKIP_INTRO")) return skip_intro;
@@ -65,8 +73,15 @@ static void copy(char *dst, size_t size, const char *src);
 void plex_new_session(char out[33]);
 
 void plex_log(const char *fmt, ...) {
+    (void)mkdir(PLEX_CACHE, 0755);
     FILE *f = fopen(PLEX_LOG, "a");
     if (!f) return;
+    if (fseek(f, 0, SEEK_END) == 0 && ftell(f) > 1024 * 1024) {
+        fclose(f);
+        (void)unlink(PLEX_LOG);
+        f = fopen(PLEX_LOG, "a");
+        if (!f) return;
+    }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);   /* same clock as the player's [t ...] marks */
     fprintf(f, "[t %lld] ", (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
@@ -101,6 +116,18 @@ int plex_init(void) {
     token[0] = '\0';
     url_count = 0;
     current = -1;
+    if (iptv_mode) {
+        copy(urls[0], sizeof urls[0], IPTV_SERVER);
+        url_local[0] = 1;
+        url_count = 1;
+        return 0;
+    }
+    if (xtorr_mode) {
+        copy(urls[0], sizeof(urls[0]), XTORR_SERVER);
+        url_local[0] = 1;
+        url_count = 1;
+        return 0;
+    }
     if (yt_mode) return yt_init();
     if (torsher_mode) return torsher_init();
     FILE *f = fopen(PLEX_CONF, "r");
@@ -148,6 +175,14 @@ static int save_conf(void) {
     for (int i = 0; i < url_count; i++) fprintf(f, "URL=%s\n", urls[i]);
     int ok = fclose(f) == 0;
     return ok && rename(tmp, PLEX_CONF) == 0 ? 0 : -1;
+}
+
+int plex_set_skip_intro(int enabled) {
+    int previous = skip_intro;
+    skip_intro = enabled != 0;
+    if (save_conf() == 0) return 0;
+    skip_intro = previous;
+    return -1;
 }
 
 int plex_has_token(void) { return token[0] != 0; }
@@ -310,16 +345,24 @@ struct conn {
     int fd;
     int64_t deadline;
     int tls;
+    int (*cancel)(void);
+    int interrupted;
     br_ssl_client_context sc;
     br_x509_minimal_context xc;
     br_sslio_context io;
     unsigned char buf[BR_SSL_BUFSIZE_BIDI];
 };
 
-static int wait_fd(int fd, short events, int64_t deadline) {
-    struct pollfd p = {.fd = fd, .events = events};
-    int left = (int)(deadline - now_ms());
-    return left > 0 && poll(&p, 1, left) > 0;
+static int wait_fd(struct conn *c, short events) {
+    struct pollfd p = {.fd = c->fd, .events = events};
+    int left;
+    while ((left = (int)(c->deadline - now_ms())) > 0) {
+        if (c->cancel && c->cancel()) { c->interrupted = 1; return 0; }
+        int result = poll(&p, 1, c->cancel && left > 50 ? 50 : left);
+        if (result > 0) return 1;
+        if (result < 0 && errno != EINTR) return 0;
+    }
+    return 0;
 }
 
 static int raw_read(void *ctx, unsigned char *buf, size_t len) {
@@ -329,7 +372,7 @@ static int raw_read(void *ctx, unsigned char *buf, size_t len) {
         if (n > 0) return (int)n;
         if (n == 0) return -1;
         if (errno != EAGAIN && errno != EINTR) return -1;
-        if (!wait_fd(c->fd, POLLIN, c->deadline)) return -1;
+        if (!wait_fd(c, POLLIN)) return -1;
     }
 }
 
@@ -339,7 +382,7 @@ static int raw_write(void *ctx, const unsigned char *buf, size_t len) {
         ssize_t n = send(c->fd, buf, len, MSG_NOSIGNAL);
         if (n > 0) return (int)n;
         if (n < 0 && errno != EAGAIN && errno != EINTR) return -1;
-        if (!wait_fd(c->fd, POLLOUT, c->deadline)) return -1;
+        if (!wait_fd(c, POLLOUT)) return -1;
     }
 }
 
@@ -382,7 +425,7 @@ static int64_t days_seconds(int64_t unix_time, uint32_t *seconds) {
 }
 
 static int http_do(const char *method, const char *base, const char *path, const char *accept,
-                   struct http_reply *r, int timeout_ms, int max_body) {
+                   struct http_reply *r, int timeout_ms, int max_body, int (*cancel)(void)) {
     memset(r, 0, sizeof(*r));
     struct target t;
     if (parse_base(base, &t) != 0) return -1;
@@ -390,6 +433,7 @@ static int http_do(const char *method, const char *base, const char *path, const
     if (!c) return -1;
     c->deadline = now_ms() + timeout_ms;
     c->tls = t.tls;
+    c->cancel = cancel;
     c->fd = connect_to(&t, timeout_ms < 2500 ? timeout_ms : 2500);
     if (c->fd < 0) {
         plex_log("connect %s:%d failed", t.host, t.port);
@@ -408,7 +452,7 @@ static int http_do(const char *method, const char *base, const char *path, const
         br_sslio_init(&c->io, &c->sc.eng, raw_read, c, raw_write, c);
     }
 
-    static char req[4608];
+    char req[4608];
     int n = snprintf(req, sizeof(req),
                      "%s %s%s HTTP/1.1\r\nHost: %s\r\nAccept: %s\r\n"
                      "X-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nX-Plex-Product: XREAL Glasses\r\n"
@@ -419,8 +463,9 @@ static int http_do(const char *method, const char *base, const char *path, const
     if (n <= 0 || n >= (int)sizeof(req) || conn_write(c, req, (size_t)n) != 0) {
         if (c->tls) plex_log("tls: %s handshake/send failed, error %d", t.host, br_ssl_engine_last_error(&c->sc.eng));
         close(c->fd);
+        int result = c->interrupted ? -2 : -1;
         free(c);
-        return -1;
+        return result;
     }
 
     size_t cap = 64 * 1024, used = 0;
@@ -440,7 +485,9 @@ static int http_do(const char *method, const char *base, const char *path, const
     if (c->tls && br_ssl_engine_last_error(&c->sc.eng) != BR_ERR_OK && !used)
         plex_log("tls: %s error %d", t.host, br_ssl_engine_last_error(&c->sc.eng));
     close(c->fd);
+    int interrupted = c->interrupted || (cancel && cancel());
     free(c);
+    if (interrupted) { free(buf); return -2; }
     if (!buf) return -1;
     buf[used] = '\0';
     char *head_end = used ? strstr(buf, "\r\n\r\n") : NULL;
@@ -463,7 +510,7 @@ static int http_do(const char *method, const char *base, const char *path, const
 }
 
 static int http_get(const char *base, const char *path, struct http_reply *r, int timeout_ms, int max_body) {
-    return http_do("GET", base, path, NULL, r, timeout_ms, max_body);
+    return http_do("GET", base, path, NULL, r, timeout_ms, max_body, NULL);
 }
 
 int plex_connect(void) {
@@ -472,7 +519,7 @@ int plex_connect(void) {
         struct http_reply r;
         int64_t t0 = now_ms();
         /* a home address answers within a few ms or not at all; the internet one gets time */
-        int bridge = yt_mode || torsher_mode;
+        int bridge = yt_mode || torsher_mode || xtorr_mode;
         int timeout = !bridge ? 1500 : url_local[i] ? 900 : 5000;
         if (http_get(urls[i], bridge ? "/status" : "/identity", &r, timeout, 65536) == 0) {
             int status = r.status;
@@ -480,7 +527,7 @@ int plex_connect(void) {
             plex_log("server %s: HTTP %d in %d ms", urls[i], status, (int)(now_ms() - t0));
             if (status == 200) {
                 current = i;
-                if (bridge) plex_log("%s: %s", torsher_mode ? "torsher" : "youtube",
+                if (bridge && !xtorr_mode) plex_log("%s: %s", torsher_mode ? "torsher" : "youtube",
                                      url_local[i] ? "at home, local network" : "away, through the internet");
                 return 0;
             }
@@ -717,6 +764,7 @@ static void fill_item(const struct tag *t, struct plex_item *it, const char *lis
         join(it->sub, sizeof(it->sub), "", dur);
     }
 
+    if (xtorr_mode || iptv_mode) attr(t, "summary", it->sub, sizeof(it->sub));
     if (it->kind == PK_MOVIE || it->kind == PK_EPISODE || it->kind == PK_OTHER) {
         snprintf(it->key, sizeof(it->key), "/library/metadata/%s", it->rating_key);
     } else {
@@ -736,6 +784,24 @@ static void fill_item(const struct tag *t, struct plex_item *it, const char *lis
 
 int plex_tabs(struct plex_tab *tabs, int max) {
     int n = 0;
+    if (iptv_mode) {
+        struct http_reply r;
+        if (api_get("/library/sections", &r, 8000) != 0) return -1;
+        struct tag t;
+        for (const char *p = r.body; n < max - 1 && (p = next_tag(p, &t));) {
+            if (t.closing || strcmp(t.name, "Directory")) continue;
+            attr(&t, "title", tabs[n].title, sizeof(tabs[n].title));
+            attr(&t, "key", tabs[n].path, sizeof(tabs[n].path));
+            if (tabs[n].title[0] && tabs[n].path[0]) n++;
+        }
+        free(r.body);
+        if (n < max) {
+            copy(tabs[n].title, sizeof(tabs[n].title), "Search");
+            copy(tabs[n].path, sizeof(tabs[n].path), "@search");
+            n++;
+        }
+        return n;
+    }
     if (yt_mode) {
         struct http_reply r;
         if (api_get("/tabs", &r, 8000) != 0) return -1;
@@ -762,7 +828,7 @@ int plex_tabs(struct plex_tab *tabs, int max) {
     struct http_reply r;
     if (api_get("/library/sections", &r, 6000) == 0) {
         struct tag t;
-        for (const char *p = r.body; n < max - 1 && (p = next_tag(p, &t));) {
+        for (const char *p = r.body; n < max - 4 && (p = next_tag(p, &t));) {
             if (t.closing || strcmp(t.name, "Directory")) continue;
             char type[16], key[16];
             attr(&t, "type", type, sizeof(type));
@@ -776,7 +842,7 @@ int plex_tabs(struct plex_tab *tabs, int max) {
     } else {
         return -1;
     }
-    if (n < max - 1) {
+    if (!xtorr_mode && n < max - 3) {
         copy(tabs[n].title, sizeof(tabs[n].title), "Recently added");
         copy(tabs[n].path, sizeof(tabs[n].path), "/library/recentlyAdded");
         n++;
@@ -786,14 +852,19 @@ int plex_tabs(struct plex_tab *tabs, int max) {
         copy(tabs[n].path, sizeof(tabs[n].path), "@search");
         n++;
     }
+    if (n < max) {
+        copy(tabs[n].title, sizeof(tabs[n].title), "Настройки");
+        copy(tabs[n].path, sizeof(tabs[n].path), "@settings");
+        n++;
+    }
     return n;
 }
 
 void plex_search_path(const char *query, char *out, size_t size) {
-    char enc[384];
+    char enc[769];
     url_encode(enc, sizeof(enc), query ? query : "");
     if (yt_mode) snprintf(out, size, "/search?q=%s", enc);
-    else if (torsher_mode) snprintf(out, size, "/search?query=%s", enc);
+    else if (torsher_mode || xtorr_mode || iptv_mode) snprintf(out, size, "/search?query=%s", enc);
     else snprintf(out, size, "/hubs/search?query=%s", enc);
 }
 
@@ -811,7 +882,10 @@ void plex_list_free(struct plex_list *l) {
 
 int plex_list_more(struct plex_list *l, int size) {
     if (l->total >= 0 && l->count >= l->total) return 0;
-    char path[256];
+    int empty_youtube_pages = 0;
+again:
+    ;
+    char path[920];
     if (yt_mode) {
         /* YouTube pages by "next" handles, not by offsets */
         if (l->count > 0 && !l->next[0]) { l->total = l->count; return 0; }
@@ -820,8 +894,10 @@ int plex_list_more(struct plex_list *l, int size) {
         snprintf(path, sizeof(path), "%s%cX-Plex-Container-Start=%d&X-Plex-Container-Size=%d",
                  l->path, strchr(l->path, '?') ? '&' : '?', l->count, size);
     }
+    char requested[sizeof(path)];
+    copy(requested, sizeof(requested), path);
     struct http_reply r;
-    if (api_get(path, &r, 10000) != 0) return -1;
+    if (api_get(path, &r, xtorr_mode ? 20000 : 10000) != 0) return -1;
     int depth = 0, added = 0;
     struct tag t;
     for (const char *p = r.body; (p = next_tag(p, &t));) {
@@ -853,6 +929,11 @@ int plex_list_more(struct plex_list *l, int size) {
     free(r.body);
     if (yt_mode && !l->next[0]) l->total = l->count;
     if (l->total == -2) l->total = added < size ? l->count : -1;
+    /* Shorts are deliberately hidden. If a whole YouTube page contains only
+     * Shorts, continue until a playable card appears instead of showing an
+     * empty tab with no way for the user to request the next page. */
+    if (yt_mode && added == 0 && l->next[0] && strcmp(l->next, requested) && ++empty_youtube_pages < 8)
+        goto again;
     return added;
 }
 
@@ -885,6 +966,19 @@ int plex_details(const char *rating_key, struct plex_details *d) {
             if (d->item.year) { snprintf(v, sizeof(v), "%d", d->item.year); join(d->info, sizeof(d->info), "", v); }
             if (d->item.duration_ms > 0) { format_duration(v, sizeof(v), d->item.duration_ms); join(d->info, sizeof(d->info), "", v); }
             if (d->item.rating10) { snprintf(v, sizeof(v), "%d.%d", d->item.rating10 / 10, d->item.rating10 % 10); join(d->info, sizeof(d->info), "", v); }
+            if (iptv_mode) {
+                attr(&t, "details", v, sizeof(v));
+                join(d->info, sizeof(d->info), "", v);
+                d->favorite = (int)attr_long(&t, "favorite");
+            } else if (xtorr_mode) {
+                attr(&t, "details", v, sizeof(v));
+                join(d->info, sizeof(d->info), "", v);
+                const char wiki_source[] = "https://ru.wikipedia.org/?curid=";
+                if (attr(&t, "source", v, sizeof(v)) && !strncmp(v, wiki_source, sizeof wiki_source - 1))
+                    snprintf(d->attribution, sizeof(d->attribution), "Википедия · CC BY-SA 4.0 · %.72s", v + 8);
+                else if (rating_key[0] == 'n' && !strncmp(v, "https://www.imdb.com/", sizeof("https://www.imdb.com/") - 1))
+                    snprintf(d->attribution, sizeof(d->attribution), "Cinemeta · %.84s", v + 8);
+            }
         } else if (found && depth == 3 && !strcmp(t.name, "Part") && in_media == 1 && !parts++) {
             attr(&t, "id", d->part_id, sizeof(d->part_id));
         } else if (found && depth == 4 && !strcmp(t.name, "Stream") && parts == 1) {
@@ -967,7 +1061,9 @@ int plex_image(const char *thumb, int w, int h, char *out, size_t out_size) {
     snprintf(out, out_size, "%s/img/%08x.jpg", PLEX_CACHE, fnv(key, 2166136261u));
     if (access(out, R_OK) == 0) return 0;
     char enc[700], path[800];
-    if (yt_mode) {
+    if (iptv_mode) {
+        snprintf(path, sizeof(path), "%s?w=%d&h=%d", thumb, w, h);
+    } else if (yt_mode) {
         snprintf(path, sizeof(path), "%s&w=%d&h=%d", thumb, w, h);
     } else {
         url_encode(enc, sizeof(enc), thumb);
@@ -1000,7 +1096,7 @@ void plex_new_session(char out[33]) {
     out[32] = '\0';
 }
 
-/* What the glasses can play: HLS (MPEG-TS) with H.264 8-bit up to 1080p and AAC stereo.
+/* What the glasses can play: HLS (MPEG-TS) with H.264 or HEVC (x265) 8-bit up to 1080p and AAC stereo.
  * Plex copies a stream that already fits (direct stream) and converts the rest. */
 static const char PROFILE[] =
     "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)"
@@ -1018,10 +1114,10 @@ int plex_prepare_stream(const char *rating_key, const char *session) {
      * решение для сессии не нужно и стоило бы лишнего запроса */
     if ((rating_key[0] == 'x' || rating_key[0] == 'h') && rating_key[1] >= '0' && rating_key[1] <= '9')
         return 0;
-    char *path = malloc(3200);
+    char *path = malloc(4096);
     if (!path) return -1;
     memcpy(path, "/video/:/transcode/universal/decision?", 39);
-    stream_query(path + 38, 3200 - 38, rating_key, session);
+    stream_query(path + 38, 4096 - 38, rating_key, session);
     struct http_reply r;
     int rc = api_get(path, &r, torsher_mode ? 65000 : 15000);
     free(path);
@@ -1035,9 +1131,28 @@ int plex_prepare_stream(const char *rating_key, const char *session) {
     return 0;
 }
 
+int plex_xtorr_stream(const char *rating_key, char *out, size_t size, int (*cancel)(void)) {
+    char path[96];
+    snprintf(path, sizeof(path), "/library/metadata/%s?play=1", rating_key);
+    struct http_reply r;
+    int result = http_do("GET", iptv_mode ? IPTV_SERVER : XTORR_SERVER, path, NULL, &r, 65000, 65536, cancel);
+    if (result != 0) return result;
+    plex_log("GET %s -> %d, %d bytes", path, r.status, r.len);
+    if (r.status != 200) { free(r.body); return -1; }
+    struct tag t;
+    out[0] = 0;
+    for (const char *p = r.body; (p = next_tag(p, &t));) {
+        if (t.closing || strcmp(t.name, "Part")) continue;
+        attr(&t, "key", out, size);
+        break;
+    }
+    free(r.body);
+    return !strncmp(out, "http://127.0.0.1:", 17) ? 0 : -1;
+}
+
 void plex_stream_url(char *out, size_t size, const char *rating_key, const char *session) {
-    /* ключи xtorr (x7, h2) — у них в метаданных готовый поток, а не HLS-сессия */
-    if ((rating_key[0] == 'x' || rating_key[0] == 'h') && rating_key[1] >= '0' && rating_key[1] <= '9') {
+    /* ключи xtorr (x7, h2) и IPTV (c1a2b3c4) — готовый поток в метаданных */
+    if (xtorr_mode || iptv_mode) {
         char path[160];
         snprintf(path, sizeof path, "/library/metadata/%s", rating_key);
         struct http_reply r;
@@ -1058,6 +1173,55 @@ void plex_stream_url(char *out, size_t size, const char *rating_key, const char 
         }
         plex_log("прямой поток %s: адреса нет, падаю на HLS", rating_key);
     }
+    if (!xtorr_mode && !iptv_mode) {
+        /* Plex without transcoding whenever the glasses can decode it as-is: h264 up to
+         * 1080p. Only 4K and foreign codecs (HEVC/AV1/VC-1) go through the transcode. */
+        char path[160];
+        snprintf(path, sizeof path, "/library/metadata/%s", rating_key);
+        struct http_reply r;
+        if (api_get(path, &r, 8000) == 0) {
+            struct tag t;
+            char res[16] = "", vcodec[16] = "", height[16] = "";
+            int direct = 0;
+            for (const char *p = r.body; (p = next_tag(p, &t));) {
+                if (t.closing) continue;
+                if (!strcmp(t.name, "Media")) {
+                    attr(&t, "videoResolution", res, sizeof res);
+                    attr(&t, "videoCodec", vcodec, sizeof vcodec);
+                    attr(&t, "height", height, sizeof height);
+                    long h = strtol(height, NULL, 10);
+                    if (!(h > 0)) {                       /* some agents only give the string */
+                        char *end = NULL;
+                        h = strtol(res, &end, 10);
+                        if (!strcmp(res, "sd")) h = 480;
+                        else if (!(end && *end == 0)) h = 0;   /* "4k" and friends */
+                    }
+                    direct = (!strcmp(vcodec, "h264") || !strcmp(vcodec, "avc")) && h > 0 && h <= 1080;
+                    plex_log("media %s: %s/%s -> %s", rating_key, res, vcodec,
+                             direct ? "direct" : "transcode");
+                    continue;
+                }
+                if (strcmp(t.name, "Part") || !direct) continue;
+                char key[512] = "";
+                attr(&t, "key", key, sizeof key);
+                if (!strncmp(key, "http://", 7) || !strncmp(key, "https://", 8)) {
+                    snprintf(out, size, "%s", key);
+                    free(r.body);
+                    plex_log("direct %s -> %s", rating_key, out);
+                    return;
+                }
+                if (key[0] == '/') {
+                    snprintf(out, size, "%s%s%cX-Plex-Token=%s", plex_server(), key,
+                             strchr(key, '?') ? '&' : '?', token);
+                    free(r.body);
+                    plex_log("direct %s -> %s", rating_key, out);
+                    return;
+                }
+            }
+            free(r.body);
+        }
+        plex_log("no direct for %s, HLS transcode", rating_key);
+    }
     int n = snprintf(out, size, "%s/video/:/transcode/universal/start.m3u8?", plex_server());
     if (n > 0 && (size_t)n < size) stream_query(out + n, size - (size_t)n, rating_key, session);
 }
@@ -1069,7 +1233,7 @@ static void stream_query(char *out, size_t size, const char *rating_key, const c
     url_encode(enc_path, sizeof(enc_path), path);
     snprintf(out, size,
              "path=%s&mediaIndex=0&partIndex=0&protocol=hls"
-             "&fastSeek=1&directPlay=0&directStream=1&directStreamAudio=0&videoQuality=100"
+             "&fastSeek=1&directPlay=0&directStream=0&directStreamAudio=0&videoQuality=100"
              "&maxVideoBitrate=%d&videoResolution=%s&subtitles=burn&audioBoost=100&location=%s"
              "&session=%s&X-Plex-Session-Identifier=%s&X-Plex-Client-Identifier=%s"
              "&X-Plex-Product=XREAL%%20Glasses&X-Plex-Platform=Generic&X-Plex-Device=XREAL%%20One%%20Pro"
@@ -1117,7 +1281,7 @@ int plex_pin_create(char *code, size_t code_size, long *id) {
     ensure_client_id();
     token[0] = '\0';
     struct http_reply r;
-    if (http_do("POST", "https://plex.tv", "/api/v2/pins?strong=false", NULL, &r, 12000, 65536) != 0) return -1;
+    if (http_do("POST", "https://plex.tv", "/api/v2/pins?strong=false", NULL, &r, 12000, 65536, NULL) != 0) return -1;
     int ok = -1;
     struct tag t;
     for (const char *p = r.body; r.status < 300 && (p = next_tag(p, &t));) {
@@ -1137,7 +1301,7 @@ int plex_pin_qr(const char *code, char *out, size_t out_size) {
     char path[64];
     snprintf(path, sizeof(path), "/api/v2/pins/qr/%s", code);
     struct http_reply r;
-    if (http_do("GET", "https://plex.tv", path, "image/png", &r, 8000, 1 << 20) != 0) return -1;
+    if (http_do("GET", "https://plex.tv", path, "image/png", &r, 8000, 1 << 20, NULL) != 0) return -1;
     int ok = -1;
     if (r.status == 200 && r.len > 8) {
         mkdir(PLEX_CACHE, 0755);
@@ -1157,7 +1321,7 @@ int plex_pin_check(long id) {
     char path[64], value[64] = "";
     snprintf(path, sizeof(path), "/api/v2/pins/%ld", id);
     struct http_reply r;
-    if (http_do("GET", "https://plex.tv", path, NULL, &r, 8000, 65536) != 0) return 0;   /* network hiccup: keep waiting */
+    if (http_do("GET", "https://plex.tv", path, NULL, &r, 8000, 65536, NULL) != 0) return 0;   /* network hiccup: keep waiting */
     int result = r.status == 404 ? -1 : 0;
     struct tag t;
     for (const char *p = r.body; r.status == 200 && (p = next_tag(p, &t));) {
@@ -1189,7 +1353,7 @@ int plex_discover(void) {
     if (!token[0]) return -1;
     struct http_reply r;
     if (http_do("GET", "https://clients.plex.tv", "/api/v2/resources?includeHttps=0&includeRelay=0", NULL, &r,
-                12000, 1 << 20) != 0 || r.status != 200) {
+                12000, 1 << 20, NULL) != 0 || r.status != 200) {
         if (r.body) free(r.body);
         return -1;
     }
@@ -1274,14 +1438,26 @@ int plex_next_episode(const struct plex_item *ep, char *rating_key, size_t size)
     plex_list_reset(&l, path);
     while (plex_list_more(&l, 100) > 0) {}
     char next_season[96] = "";
-    for (int i = 0; i < l.count; i++)
-        if (l.items[i].kind == PK_SEASON && l.items[i].index == season + 1) { copy(next_season, sizeof(next_season), l.items[i].key); break; }
+    long next_index = LONG_MAX;
+    for (int i = 0; i < l.count; i++) {
+        if (l.items[i].kind == PK_SEASON && l.items[i].index > season && l.items[i].index < next_index) {
+            next_index = l.items[i].index;
+            copy(next_season, sizeof(next_season), l.items[i].key);
+        }
+    }
     plex_list_free(&l);
     if (!next_season[0]) return -1;
     memset(&l, 0, sizeof(l));
     plex_list_reset(&l, next_season);
-    plex_list_more(&l, 5);
-    if (l.count > 0) { copy(rating_key, size, l.items[0].rating_key); found = 0; }
+    plex_list_more(&l, 100);
+    long first_episode = LONG_MAX;
+    for (int i = 0; i < l.count; i++) {
+        if (l.items[i].kind == PK_EPISODE && l.items[i].index < first_episode) {
+            first_episode = l.items[i].index;
+            copy(rating_key, size, l.items[i].rating_key);
+            found = 0;
+        }
+    }
     plex_list_free(&l);
     return found;
 }
@@ -1309,7 +1485,9 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
         if (!thumbs[i][0]) { files[i][0] = '\0'; continue; }
         if (access(files[i], R_OK) == 0) { got++; continue; }
         char enc[700], target[800];
-        if (yt_mode) {
+        if (iptv_mode) {
+            snprintf(target, sizeof(target), "%s?w=%d&h=%d", thumbs[i], w, h);
+        } else if (yt_mode) {
             snprintf(target, sizeof(target), "%s&w=%d&h=%d", thumbs[i], w, h);
         } else {
             url_encode(enc, sizeof(enc), thumbs[i]);
@@ -1345,7 +1523,8 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
             } else {
                 if (j->used + 8192 > j->cap) {
                     j->cap = j->cap ? j->cap * 2 : 65536;
-                    char *nb = j->cap <= (1 << 21) ? realloc(j->buf, j->cap) : NULL;
+                    size_t max_cap = iptv_mode ? 600 * 1024 : (1 << 21);
+                    char *nb = j->cap <= max_cap ? realloc(j->buf, j->cap) : NULL;
                     if (!nb) done = -1; else j->buf = nb;
                 }
                 if (!done) {
@@ -1389,7 +1568,8 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
 /* youtube.conf (URL=http://nas:27200 lines); without it the Plex server's addresses
  * with port 27200: the service runs on the same NAS */
 static int yt_init(void) {
-    FILE *f = fopen(YT_CONF, "r");
+    const char *yt_conf = getenv("XREAL_YT_CONF");
+    FILE *f = fopen((yt_conf && yt_conf[0]) ? yt_conf : YT_CONF, "r");
     char line[256];
     /* LOCAL= (home network) addresses are tried first, then INTERNET= ones; an old-style URL=
      * counts as local when its host is a private address */
@@ -1406,7 +1586,7 @@ static int yt_init(void) {
             if (!strcmp(line, "LOCAL")) local = 1;
             else if (!strcmp(line, "INTERNET")) local = 0;
             else if (!strcmp(line, "URL"))
-                local = !strncmp(h, "192.168.", 8) || !strncmp(h, "10.", 3) || !strncmp(h, "169.254.", 8) ||
+                local = !strncmp(h, "127.", 4) || !strncmp(h, "192.168.", 8) || !strncmp(h, "10.", 3) || !strncmp(h, "169.254.", 8) ||
                         (!strncmp(h, "172.", 4) && atoi(h + 4) >= 16 && atoi(h + 4) <= 31);
             else continue;
             if (local && url_count < MAX_URLS) { url_local[url_count] = 1; copy(urls[url_count++], sizeof(urls[0]), v); }
@@ -1512,18 +1692,26 @@ int plex_yt_signin_poll(void) {
     return 0;
 }
 
-int plex_yt_play_url(const char *video_id, char *url, size_t size, char *audio, size_t audio_size) {
+int plex_yt_play_url(const char *video_id, char *url, size_t size, char *audio, size_t audio_size, struct plex_details *details) {
     char path[64], v[200] = "", a[200] = "";
     snprintf(path, sizeof(path), "/play/%s%s", video_id, low_memory ? "?max=720" : "");
     struct http_reply r;
     if (api_get(path, &r, 60000) != 0) return -1;
+    details->skip_count = 0;
     struct tag t;
-    for (const char *p = r.body; (p = next_tag(p, &t));)
+    for (const char *p = r.body; (p = next_tag(p, &t));) {
+        if (!t.closing && !strcmp(t.name, "Skip") && details->skip_count < 64) {
+            int64_t start = attr_ll(&t, "start"), end = attr_ll(&t, "end");
+            if (start >= 0 && end > start) {
+                details->skips[details->skip_count].start = start;
+                details->skips[details->skip_count++].end = end;
+            }
+        }
         if (!t.closing && !strcmp(t.name, "Play")) {
             attr(&t, "video", v, sizeof(v));
             attr(&t, "audio", a, sizeof(a));
-            break;
         }
+    }
     free(r.body);
     if (!v[0]) return -1;
     snprintf(url, size, "%s%s", plex_server(), v);
@@ -1539,6 +1727,10 @@ void plex_yt_details(const struct plex_item *it, struct plex_details *d) {
     copy(d->heading, sizeof(d->heading), it->title);
     copy(d->info, sizeof(d->info), it->sub);
     copy(d->summary, sizeof(d->summary), it->summary);
+    char path[80];
+    snprintf(path, sizeof(path), "/prepare/%s", it->rating_key);
+    struct http_reply reply;
+    if (api_get(path, &reply, 1000) == 0) free(reply.body);
 }
 
 static int put_part(const char *part, const char *query) {
@@ -1546,7 +1738,7 @@ static int put_part(const char *part, const char *query) {
     char path[160];
     snprintf(path, sizeof(path), "/library/parts/%s?%s&allParts=1", part, query);
     struct http_reply r;
-    if (http_do("PUT", urls[current], path, NULL, &r, 6000, 65536) != 0) return -1;
+    if (http_do("PUT", urls[current], path, NULL, &r, 6000, 65536, NULL) != 0) return -1;
     int ok = r.status == 200 ? 0 : -1;
     plex_log("PUT %s -> %d", path, r.status);
     free(r.body);
@@ -1567,5 +1759,16 @@ int plex_select_subtitle(struct plex_details *d, int index) {
     snprintf(q, sizeof(q), "subtitleStreamID=%s", index >= 0 && index < d->sub_count ? d->subs[index].id : "0");
     if (put_part(d->part_id, q) != 0) return -1;
     d->sub_sel = index >= 0 && index < d->sub_count ? index : -1;
+    return 0;
+}
+
+
+int plex_iptv_fav(const char *rating_key, int on) {
+    char path[160];
+    snprintf(path, sizeof path, "/fav?id=%s&on=%d", rating_key, on ? 1 : 0);
+    struct http_reply r;
+    if (api_get(path, &r, 8000) != 0) return -1;
+    free(r.body);
+    plex_log("iptv fav %s -> %d", rating_key, on);
     return 0;
 }
