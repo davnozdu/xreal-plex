@@ -1370,8 +1370,13 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
                     char tmp[220];
                     snprintf(tmp, sizeof(tmp), "%s.part", files[map[k]]);
                     FILE *f = fopen(tmp, "wb");
-                    if (f && fwrite(body, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0 && rename(tmp, files[map[k]]) == 0) got++;
-                    else { if (f) fclose(f); unlink(tmp); }
+                    int ok = 0;
+                    if (f) {
+                        ok = fwrite(body, 1, (size_t)len, f) == (size_t)len;
+                        if (fclose(f) != 0) ok = 0;   /* f is gone either way */
+                    }
+                    if (ok && rename(tmp, files[map[k]]) == 0) got++;
+                    else unlink(tmp);
                 }
             }
         }
