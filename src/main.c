@@ -1122,11 +1122,12 @@ int main(int argc, char **argv) {
     pilot_pause();
     browser();
     plex_log("exit");
+    alarm(3);
     pilot_continue();
     ui_posters_stop();
     unlink(PID_FILE);
     screen_close();
     close(kfd);
     ui_reset_cache();
-    return 0;
+    _exit(0);
 }
