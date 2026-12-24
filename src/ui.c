@@ -3,9 +3,13 @@
 
 #include "ui.h"
 #include "plex.h"
+#include "jpegd.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <stdio.h>
@@ -121,8 +125,121 @@ static unsigned char *read_file(const char *path, int *len) {
     return buf;
 }
 
+/* The JPEG block of the SoC, driven by a helper process (jpegd.c). Whatever it does not
+ * take, or while it is starting, stb_image decodes as before. */
+#define JPEGD_BIN "/usrdata/opt/bin/xreal_jpegd"
+#define JPEGD_REPLY_MS 400
+static enum { JPEGD_IDLE, JPEGD_STARTING, JPEGD_READY, JPEGD_OFF } jd_state;
+static pid_t jd_pid;
+static int jd_in = -1, jd_out = -1;
+static uint16_t *jd_px;
+
+static void jpegd_close(void) {
+    if (jd_in >= 0) close(jd_in);
+    if (jd_out >= 0) close(jd_out);
+    if (jd_px) munmap(jd_px, JPEGD_MAX_OUT);
+    jd_in = jd_out = -1;
+    jd_px = NULL;
+}
+
+/* 1 = a reply is there; the helper may also have left (idle) or never come up */
+static int jpegd_reply(int timeout_ms, int32_t *rc) {
+    struct pollfd p = {.fd = jd_out, .events = POLLIN};
+    int n;
+    do n = poll(&p, 1, timeout_ms); while (n < 0 && errno == EINTR);
+    if (n == 0) return 0;
+    return n > 0 && read(jd_out, rc, sizeof(*rc)) == (ssize_t)sizeof(*rc) ? 1 : -1;
+}
+
+static void jpegd_reap(void) {
+    if (jd_pid > 0 && waitpid(jd_pid, NULL, WNOHANG) == jd_pid) jd_pid = 0;
+}
+
+static void jpegd_start(void) {
+    jpegd_reap();
+    if (jd_state == JPEGD_READY && jd_pid == 0) { jpegd_close(); jd_state = JPEGD_IDLE; }   /* left when idle */
+    if (jd_state != JPEGD_IDLE || jd_pid > 0 || plex_is_iptv()) return;
+    if (access(JPEGD_BIN, X_OK) != 0) { jd_state = JPEGD_OFF; return; }
+    int rq[2] = {-1, -1}, rp[2] = {-1, -1};
+    char name[64];
+    snprintf(name, sizeof(name), "/tmp/.jpegd.%d", (int)getpid());
+    int px = open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    unlink(name);
+    if (px >= 0 && ftruncate(px, JPEGD_MAX_OUT) == 0) {
+        jd_px = mmap(NULL, JPEGD_MAX_OUT, PROT_READ | PROT_WRITE, MAP_SHARED, px, 0);
+        if (jd_px == MAP_FAILED) jd_px = NULL;
+    }
+    if (jd_px && pipe(rq) == 0 && pipe(rp) == 0) jd_pid = fork();
+    if (jd_px && rp[1] >= 0 && jd_pid == 0) {
+        /* nothing else is inherited: not the grabbed buttons, not the display */
+        for (int fd = 3; fd < 256; fd++) if (fd != rq[0] && fd != rp[1] && fd != px) close(fd);
+        fcntl(px, F_SETFD, 0);
+        setsid();
+        char a[3][12];
+        snprintf(a[0], sizeof(a[0]), "%d", rq[0]);
+        snprintf(a[1], sizeof(a[1]), "%d", rp[1]);
+        snprintf(a[2], sizeof(a[2]), "%d", px);
+        setenv("LD_LIBRARY_PATH", "/lib:/usr/lib:/usrdata/pilot/bin", 1);
+        execl(JPEGD_BIN, "xreal_jpegd", a[0], a[1], a[2], (char *)NULL);
+        _exit(127);
+    }
+    if (rq[0] >= 0) close(rq[0]);
+    if (rp[1] >= 0) close(rp[1]);
+    if (px >= 0) close(px);
+    jd_in = rq[1];
+    jd_out = rp[0];
+    if (jd_in >= 0) fcntl(jd_in, F_SETFD, FD_CLOEXEC);
+    if (jd_out >= 0) fcntl(jd_out, F_SETFD, FD_CLOEXEC);
+    jd_state = JPEGD_STARTING;
+    if (jd_pid <= 0) { jd_pid = 0; jpegd_close(); jd_state = JPEGD_OFF; }
+}
+
+/* before a player starts, and at exit: the decoder channel and its memory must be free */
+void ui_jpegd_stop(void) {
+    jpegd_close();
+    if (jd_state != JPEGD_OFF) jd_state = JPEGD_IDLE;
+    for (int i = 0; jd_pid > 0 && i < 150; i++) {
+        jpegd_reap();
+        if (jd_pid > 0) usleep(10000);
+    }
+}
+
+static int jpegd_decode(const char *path, uint16_t *out, int dw, int dh) {
+    int32_t rc = 0;
+    struct jpegd_request rq = {.width = dw, .height = dh};
+    if (jd_state == JPEGD_STARTING) {
+        int got = jpegd_reply(0, &rc);
+        if (got == 0) return -1;
+        if (got < 0 || rc != 0) { plex_log("jpegd: not available (%d)", (int)rc); jpegd_close(); jd_state = JPEGD_OFF; return -1; }
+        jd_state = JPEGD_READY;
+    }
+    if (jd_state != JPEGD_READY || dw > 640 || dh > 640 || strlen(path) >= sizeof(rq.path)) return -1;
+    snprintf(rq.path, sizeof(rq.path), "%s", path);
+    int got = write(jd_in, &rq, sizeof(rq)) == (ssize_t)sizeof(rq) ? jpegd_reply(JPEGD_REPLY_MS, &rc) : -1;
+    if (got < 0) {                              /* left after a quiet while: again next time */
+        jpegd_close();
+        jd_state = JPEGD_IDLE;
+        jpegd_start();
+        return -1;
+    }
+    if (got == 0 || rc == -5) {                 /* stuck: never wait for it again */
+        plex_log("jpegd: no answer for %s", path);
+        jpegd_close();
+        jd_state = JPEGD_OFF;
+        return -1;
+    }
+    if (rc != 0) return -1;
+    memcpy(out, jd_px, (size_t)dw * (size_t)dh * 2);
+    return 0;
+}
+
 /* cover-scales the picture into dw x dh RGB565 */
 static uint16_t *decode(const char *path, int dw, int dh) {
+    if (jd_state == JPEGD_STARTING || jd_state == JPEGD_READY) {
+        uint16_t *hw = malloc((size_t)dw * (size_t)dh * 2);
+        if (hw && jpegd_decode(path, hw, dw, dh) == 0) return hw;
+        free(hw);
+    }
     int len = 0;
     unsigned char *buf = read_file(path, &len);
     if (!buf) return NULL;
@@ -429,6 +546,7 @@ static void fetch_start(struct ui_level *lv, int page) {
     if (!n) return;
     pid_t pid = fork();
     if (pid == 0) {
+        jpegd_close();       /* the helper must see its pipe close when the UI goes */
         char files[UI_PER_PAGE][200];
         int first = n < UI_PER_PAGE ? n : UI_PER_PAGE;
         plex_images(thumbs, first, UI_POSTER_W, UI_POSTER_H, files);          /* this page */
@@ -449,6 +567,7 @@ int ui_load_posters(struct ui_state *s, int (*stop)(void)) {
         if (idx >= lv->list.count) break;
         const char *t = lv->list.items[idx].thumb;
         if (!t[0] || find_poster(t, UI_POSTER_W, UI_POSTER_H)) continue;
+        jpegd_start();
         char file[200];
         plex_image_path(t, UI_POSTER_W, UI_POSTER_H, file, sizeof(file));
         if (access(file, R_OK) == 0) {
@@ -571,6 +690,7 @@ void ui_details_setup(struct ui_details *u) {
 }
 
 int ui_load_details_poster(struct ui_details *u) {
+    if (u->info.item.thumb[0] && !find_poster(u->info.item.thumb, BIG_W, BIG_H)) jpegd_start();
     cpu_boost(1);
     int got = load_poster(u->info.item.thumb, BIG_W, BIG_H);
     cpu_boost(0);

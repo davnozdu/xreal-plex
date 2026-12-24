@@ -7,6 +7,8 @@ mkdir -p "$P/pkg" "$P/opt/packages/plex" "$P/opt/packages/youtube" "$P/opt/packa
 echo plex > "$P/pkg/ID"; echo "$1" > "$P/pkg/VERSION"
 printf 'opt/var/youtube.conf\nopt/var/torsher.conf\n' > "$P/pkg/conffiles"
 install -m 755 "$HERE/dist/xreal_plex" "$P/opt/packages/plex/xreal_plex"
+mkdir -p "$P/opt/bin"
+install -m 755 "$HERE/dist/xreal_jpegd" "$P/opt/bin/xreal_jpegd"   # hardware JPEG for posters
 install -m 644 "$HERE/device/app.conf" "$P/opt/packages/plex/app.conf"
 install -m 644 "$HERE/device/youtube.conf" "$P/opt/packages/youtube/app.conf"
 install -m 644 "$HERE/device/torsher.conf" "$P/opt/packages/torsher/app.conf"

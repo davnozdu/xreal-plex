@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SOURCES = ['main.c', 'plex.c', 'ui.c', 'osd.c', 'keys.c']
 KBD = ROOT / 'third_party/xreal-kbd'   # the shared keyboard (git submodule davnozdu/xreal-kbd)
-LIBDL = {'dlopen', 'dlsym', 'dlerror', 'dlclose'}
+LIBDL = {'dlopen', 'dlsym', 'dlerror', 'dlclose', 'dlvsym'}
 LIBM = {'pow', 'powf', 'ldexp', 'floor', 'floorf', 'ceil', 'ceilf', 'sqrt', 'sqrtf', 'exp', 'expf',
         'log', 'logf', 'fmod', 'fmodf', 'cos', 'cosf', 'sin', 'sinf', 'atan2', 'atan2f', 'frexp'}
 DATA = {'stdout', 'stderr', 'stdin'}
@@ -53,6 +53,40 @@ def make_stub(clang, out_dir, soname, symbols):
                     f'-Wl,--version-script,{stem.with_suffix(".map")}', '-o', str(out_dir / soname)], check=True)
 
 
+def link(clang, nm, td, objects, output, extra=()):
+    defined, undefined = set(), set()
+    for obj in objects:
+        for line in subprocess.run([nm, str(obj)], check=True, capture_output=True,
+                                   text=True).stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == 'U':
+                undefined.add(parts[1])
+            elif len(parts) == 3:
+                defined.add(parts[2])
+    need = undefined - defined
+    print('imports:', ' '.join(sorted(need)))
+    if 'getentropy' in need:
+        raise SystemExit('getentropy needs GLIBC_2.25')
+    stubs = td / f'stubs-{output.name}'
+    stubs.mkdir()
+    libs = {
+        'libdl.so.2': {s for s in need if s in LIBDL},
+        'libm.so.6': {s for s in need if s in LIBM},
+    }
+    libs['libc.so.6'] = need - libs['libdl.so.2'] - libs['libm.so.6']
+    for soname, syms in libs.items():
+        make_stub(clang, stubs, soname, syms)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([clang, '--target=aarch64-linux-gnu', '-nostdlib', '-fuse-ld=lld',
+                    '-Wl,--fix-cortex-a53-843419',
+                    '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
+                    '-Wl,--disable-new-dtags,-rpath,/lib:/usr/lib', '-Wl,--no-undefined', *extra,
+                    *map(str, objects), '-L', str(stubs), *[f'-l:{s}' for s in libs], '-o', str(output)],
+                   check=True)
+    print(f'Built {output} ({output.stat().st_size} bytes)')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--clang', default='clang')
@@ -70,6 +104,7 @@ def main():
         if not (KBD / 'kbd.c').exists():
             raise SystemExit('third_party/xreal-kbd is empty: git submodule update --init')
         jobs += [(src, BEARSSL_FLAGS) for src in sorted((BEARSSL / 'src').rglob('*.c'))]
+        jobs += [(ROOT / 'src/jpegd.c', CFLAGS)]
         procs = []
         for i, (src, flags) in enumerate(jobs):
             obj = td / f'{i:03d}_{Path(src).stem}.o'
@@ -83,37 +118,10 @@ def main():
             if proc.wait() != 0:
                 raise SystemExit('compile failed')
 
-        defined, undefined = set(), set()
-        for obj in objects:
-            for line in subprocess.run([args.nm, str(obj)], check=True, capture_output=True,
-                                       text=True).stdout.splitlines():
-                parts = line.split()
-                if len(parts) == 2 and parts[0] == 'U':
-                    undefined.add(parts[1])
-                elif len(parts) == 3:
-                    defined.add(parts[2])
-        need = undefined - defined
-        print('imports:', ' '.join(sorted(need)))
-        if 'getentropy' in need:
-            raise SystemExit('getentropy needs GLIBC_2.25')
-        stubs = td / 'stubs'
-        stubs.mkdir()
-        libs = {
-            'libdl.so.2': {s for s in need if s in LIBDL},
-            'libm.so.6': {s for s in need if s in LIBM},
-        }
-        libs['libc.so.6'] = need - libs['libdl.so.2'] - libs['libm.so.6']
-        for soname, syms in libs.items():
-            make_stub(args.clang, stubs, soname, syms)
-
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([args.clang, '--target=aarch64-linux-gnu', '-nostdlib', '-fuse-ld=lld',
-                        '-Wl,--fix-cortex-a53-843419',
-                        '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
-                        '-Wl,--disable-new-dtags,-rpath,/lib:/usr/lib', '-Wl,--no-undefined',
-                        *map(str, objects), '-L', str(stubs), *[f'-l:{s}' for s in libs], '-o', str(args.output)],
-                       check=True)
-    print(f'Built {args.output} ({args.output.stat().st_size} bytes)')
+        # objects[0] is the start code, the last one the JPEG helper
+        link(args.clang, args.nm, td, objects[:-1], args.output)
+        link(args.clang, args.nm, td, [objects[0], objects[-1]], args.output.parent / 'xreal_jpegd',
+             ['-Wl,--export-dynamic-symbol=dlsym'])
 
 
 if __name__ == '__main__':

@@ -408,6 +408,7 @@ static int play(struct ui_details *u, int64_t start_ms) {
     }
     stop_other_players();
     ui_posters_stop();
+    ui_jpegd_stop();
     int yt = plex_is_youtube();
     int xtorr = plex_is_xtorr();
     int iptv = plex_is_iptv();
@@ -1125,6 +1126,7 @@ int main(int argc, char **argv) {
     alarm(3);
     pilot_continue();
     ui_posters_stop();
+    ui_jpegd_stop();
     unlink(PID_FILE);
     screen_close();
     close(kfd);

@@ -69,5 +69,6 @@ void ui_draw_message(struct osd *d, const char *title, const char *lines);
 void ui_draw_playing(struct osd *d, const char *title);
 void ui_reset_cache(void);
 void ui_posters_stop(void);
+void ui_jpegd_stop(void);   /* frees the hardware decoder for a player */
 
 #endif
