@@ -33,6 +33,8 @@ jobs:
         with:
           fail_on_unmatched_files: true
           body: |
+            **Новое:** защищённые соединения (TLS) шифруются командами AES процессора, это быстрее и меньше греет. Постеры декодирует аппаратный блок JPEG.
+
             XREAL Plex — клиент Plex для очков XREAL One Pro, плюс пункты меню **YouTube Cloud** (сервис xreal-youtube на NAS) и **Torsher** (через xreal-bridge).
             Экранная клавиатура (общая davnozdu/xreal-kbd): AirMouse, EN/RU/UK/123, голосовой ввод (долгое +/−, нужен пакет dictation), пульт по UDP.
             Ставится установщиком [xreal-installer](https://github.com/davnozdu/xreal-installer) (пакет `plex`).
