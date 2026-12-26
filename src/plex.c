@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -402,21 +403,45 @@ static int conn_read(struct conn *c, char *buf, size_t len) {
     return raw_read(c, (unsigned char *)buf, len);
 }
 
-/* de-chunks in place, returns the new length */
-static int dechunk(char *body, int len) {
+/* The caller provides a NUL after the received bytes. Never publish a
+ * partial response as a complete catalog or a cached poster. */
+static int response_length(char *headers, char *body, int len) {
+    int chunked = 0;
+    long expected = -1;
+    for (char *h = headers; (h = strstr(h, "\r\n")) != NULL;) {
+        h += 2;
+        if (!strncasecmp(h, "Content-Length:", 15)) {
+            char *tail;
+            long n = strtol(h + 15, &tail, 10);
+            if (tail == h + 15 || n < 0 || n > INT_MAX) return -1;
+            while (*tail == ' ' || *tail == '\t') tail++;
+            if (*tail && *tail != '\r') return -1;
+            expected = n;
+        } else if (!strncasecmp(h, "Transfer-Encoding:", 18)) {
+            char *v = h + 18;
+            while (*v == ' ' || *v == '\t') v++;
+            chunked = !strncasecmp(v, "chunked", 7);
+        }
+    }
+    if (!chunked) return expected < 0 || expected == len ? len : -1;
     char *in = body, *out = body, *end = body + len;
     while (in < end) {
-        long size = strtol(in, NULL, 16);
-        char *crlf = strstr(in, "\r\n");
-        if (!crlf || size <= 0) break;
+        char *tail, *crlf = strstr(in, "\r\n");
+        if (!crlf || crlf == in) return -1;
+        long size = strtol(in, &tail, 16);
+        if (tail == in || (tail != crlf && *tail != ';') || size < 0) return -1;
         in = crlf + 2;
-        if (in + size > end) size = end - in;
+        if (!size) {
+            if (strncmp(in, "\r\n", 2) && !strstr(in, "\r\n\r\n")) return -1;
+            *out = 0;
+            return (int)(out - body);
+        }
+        if (size > end - in - 2 || memcmp(in + size, "\r\n", 2)) return -1;
         memmove(out, in, (size_t)size);
         out += size;
         in += size + 2;
     }
-    *out = '\0';
-    return (int)(out - body);
+    return -1;
 }
 
 static int64_t days_seconds(int64_t unix_time, uint32_t *seconds) {
@@ -498,12 +523,12 @@ static int http_do(const char *method, const char *base, const char *path, const
     }
     r->status = atoi(buf + 9);
     *head_end = '\0';
-    int chunked = strstr(buf, "chunked") != NULL;
     char *body = head_end + 4;
     int len = (int)(used - (size_t)(body - buf));
+    len = response_length(buf, body, len);
+    if (len < 0 || len > max_body) { free(buf); return -1; }
     memmove(buf, body, (size_t)len);
     buf[len] = '\0';
-    if (chunked) len = dechunk(buf, len);
     r->body = buf;
     r->len = len;
     return 0;
@@ -1074,8 +1099,8 @@ int plex_image(const char *thumb, int w, int h, char *out, size_t out_size) {
     char tmp[200];
     snprintf(tmp, sizeof(tmp), "%s.part", out);
     FILE *f = fopen(tmp, "wb");
-    int ok = f && fwrite(r.body, 1, (size_t)r.len, f) == (size_t)r.len;
-    if (f) fclose(f);
+    int ok = f && r.len > 0 && fwrite(r.body, 1, (size_t)r.len, f) == (size_t)r.len;
+    if (f && fclose(f) != 0) ok = 0;
     free(r.body);
     if (!ok || rename(tmp, out) != 0) {
         unlink(tmp);
@@ -1473,6 +1498,8 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
     struct job { int fd, state; char *buf; size_t used, cap; char req[1400]; size_t sent, len; } jobs[MAXP];
     int64_t deadline = now_ms() + 8000;
     int got = 0, active = 0;
+    struct sockaddr_in addr;
+    int resolved = 0;
     mkdir(PLEX_CACHE, 0755);
     mkdir(PLEX_CACHE "/img", 0755);
     for (int i = 0; i < n; i++) {
@@ -1497,8 +1524,9 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
                                   "GET %s%s HTTP/1.1\r\n"
                                   "Host: %s:%d\r\nX-Plex-Token: %s\r\nX-Plex-Client-Identifier: %s\r\nConnection: close\r\n\r\n",
                                   t.path, target, t.host, t.port, token, client_id);
-        struct sockaddr_in addr;
-        if (resolve(&t, &addr) != 0) continue;
+        if (j->len >= sizeof j->req || now_ms() >= deadline) continue;
+        if (!resolved) resolved = resolve(&t, &addr) == 0 ? 1 : -1;
+        if (resolved < 0 || now_ms() >= deadline) continue;
         j->fd = socket(AF_INET, SOCK_STREAM, 0);
         if (j->fd < 0) continue;
         fcntl(j->fd, F_SETFL, fcntl(j->fd, F_GETFL, 0) | O_NONBLOCK);
@@ -1511,7 +1539,11 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
         int map[MAXP], np = 0;
         for (int i = 0; i < n; i++)
             if (jobs[i].fd >= 0) { p[np].fd = jobs[i].fd; p[np].events = jobs[i].state == 1 ? POLLOUT : POLLIN; p[np].revents = 0; map[np++] = i; }
-        if (poll(p, (nfds_t)np, (int)(deadline - now_ms())) <= 0) break;
+        int64_t left = deadline - now_ms();
+        if (left <= 0) break;
+        int ready = poll(p, (nfds_t)np, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
         for (int k = 0; k < np; k++) {
             struct job *j = &jobs[map[k]];
             if (!p[k].revents) continue;
@@ -1538,14 +1570,15 @@ int plex_images(const char *const *thumbs, int n, int w, int h, char (*files)[20
             close(j->fd);
             j->fd = -1;
             active--;
+            if (done == 1) j->buf[j->used] = 0;
             if (done == 1 && j->used > 12 && !strncmp(j->buf, "HTTP/1.", 7) && atoi(j->buf + 9) == 200) {
-                j->buf[j->used] = '\0';
                 char *body = strstr(j->buf, "\r\n\r\n");
                 if (body) {
                     *body = '\0';
                     body += 4;
                     int len = (int)(j->used - (size_t)(body - j->buf));
-                    if (strstr(j->buf, "chunked")) len = dechunk(body, len);
+                    len = response_length(j->buf, body, len);
+                    if (len <= 0) continue;
                     char tmp[220];
                     snprintf(tmp, sizeof(tmp), "%s.part", files[map[k]]);
                     FILE *f = fopen(tmp, "wb");
